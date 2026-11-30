@@ -2049,6 +2049,8 @@ window.__ModuleLoader__.load({
       snoozeInDayFew: 'Em {count} dias',
     };
     const LOCALES = Object.freeze({ en, zh, ja, es, fr, de, ru, pt });
+    /* Match DSH SidebarRoot CSS-module classes across any build hash (e.g. .kB3qhq_*, .wtg9ga_*, .hHd-Xa_*). */
+    const hostCls = (name) => `:is([class$="_${name}"],[class*="_${name} "])`;
 
     const styles = `
       .t3i-root { --t3i-accent:#1b4ed8; --t3i-row-hover:var(--dsw-alias-interactive-bg-hover, rgb(38 49 72 / .06)); --t3i-row-active:color-mix(in srgb, var(--dsw-alias-bg-layer-1, #fff) 86%, transparent); --t3i-row-selected:color-mix(in srgb, var(--dsw-alias-bg-layer-1, #fff) 72%, transparent); --t3i-row-active-shadow:inset 0 0 0 1px color-mix(in srgb, var(--dsw-alias-label-primary, #0f1115) 7%, transparent), 0 1px 2px color-mix(in srgb, var(--dsw-alias-label-primary, #0f1115) 5%, transparent); --t3i-row-selected-shadow:inset 0 0 0 1px color-mix(in srgb, var(--dsw-alias-label-primary, #0f1115) 7%, transparent); --t3i-control-hover:var(--dsw-alias-interactive-bg-hover, rgb(38 49 72 / .06)); --t3i-control-active:var(--dsw-alias-interactive-bg-active, rgb(38 49 72 / .10)); --t3i-search-focus:color-mix(in srgb, var(--dsw-alias-bg-layer-1, #fff) 86%, transparent); --t3i-dragging-bg:color-mix(in srgb, var(--dsw-alias-bg-layer-1, #fff) 96%, transparent); --t3i-dragging-shadow:0 10px 24px rgb(0 0 0 / .24); --t3i-scope-cutout:color-mix(in srgb, var(--dsw-specific-sidebar-fill, #f9fafb) 90%, var(--dsw-alias-label-primary, #0f1115) 10%); --t3i-secondary-label:var(--dsw-alias-label-secondary); --t3i-recede-title:color-mix(in srgb, var(--dsw-alias-label-primary) 76%, transparent); --t3i-settled-title:var(--t3i-secondary-label); box-sizing:border-box; display:flex; flex:1; min-width:0; min-height:0; flex-direction:column; overflow-x:clip; color:var(--dsw-alias-label-primary); font:inherit; user-select:none; -webkit-user-select:none; }
@@ -2606,73 +2608,42 @@ window.__ModuleLoader__.load({
       .t3i-root:not([data-wide="true"]) .t3i-rail-unread::after { content:''; position:absolute; right:6px; top:6px; width:7px; height:7px; border-radius:999px; background:#007a55; box-shadow:0 0 0 2px var(--t3i-sidebar-background, var(--dsw-specific-sidebar-fill, #f9fafb)); }
       body[data-ds-dark-theme] .t3i-root:not([data-wide="true"]) .t3i-rail-unread::after { background:#34d399; }
 
-      /* Host shell adaptation — applies only while the Inbox owns a wide sidebar (DSH 0.2.2-rc.1 & 0.2.2-rc.3+). */
-      html[data-t3-inbox="wide"] .kB3qhq_newSessionRow,
-      html[data-t3-inbox="wide"] .kB3qhq_newSession,
-      html[data-t3-inbox="wide"] .kB3qhq_footArea,
-      html[data-t3-inbox="wide"] .kB3qhq_scrollFade,
-      html[data-t3-inbox="wide"] .wtg9ga_newSessionRow,
-      html[data-t3-inbox="wide"] .wtg9ga_newSession,
-      html[data-t3-inbox="wide"] .wtg9ga_footArea,
-      html[data-t3-inbox="wide"] .wtg9ga_scrollFade { display:none !important; }
+      /* Host shell adaptation — hash-agnostic across DSH Desktop, Web, and future builds (e.g. .kB3qhq_*, .wtg9ga_*, .hHd-Xa_*). */
+      html[data-t3-inbox="wide"] :is(${hostCls('newSessionRow')},${hostCls('newSession')},${hostCls('footArea')},${hostCls('scrollFade')}) { display:none !important; }
       html[data-t3-inbox-background="t3"] body { --t3i-sidebar-background:${DEFAULT_SIDEBAR_APPEARANCE.light}; }
       html[data-t3-inbox-background="t3"] body[data-ds-dark-theme] { --t3i-sidebar-background:${DEFAULT_SIDEBAR_APPEARANCE.dark}; }
       html[data-t3-inbox-background="custom"] body { --t3i-sidebar-background:var(--t3i-sidebar-light); }
       html[data-t3-inbox-background="custom"] body[data-ds-dark-theme] { --t3i-sidebar-background:var(--t3i-sidebar-dark); }
       html[data-t3-inbox="wide"]:is([data-t3-inbox-background="t3"],[data-t3-inbox-background="custom"])
-        :is(.t3i-root[data-wide="true"],.kB3qhq_root,.kB3qhq_topStrip,.kB3qhq_panelList,.wtg9ga_root,.wtg9ga_topStrip,.wtg9ga_panelList) { background-color:var(--t3i-sidebar-background); }
-      html[data-t3-inbox="wide"] .kB3qhq_topStrip { height:44px; padding:6px 12px 0; }
-      html[data-t3-inbox="wide"] .kB3qhq_logoRow { height:40px; padding:4px 4px 4px 8px; margin:0; gap:6px; background:transparent; }
-      html[data-t3-inbox="wide"] .kB3qhq_topStrip + .kB3qhq_logoRow { position:relative; z-index:1; height:44px; margin:-44px calc(44px - var(--dsh-sidebar-inline-padding, 8px)) 0 calc(88px - var(--dsh-sidebar-inline-padding, 8px)); padding:6px 0 0; }
-      html[data-t3-inbox="wide"][data-fullscreen] .kB3qhq_topStrip + .kB3qhq_logoRow { margin:-44px calc(12px - var(--dsh-sidebar-inline-padding, 8px)) 0 calc(48px - var(--dsh-sidebar-inline-padding, 8px)); }
-      html[data-t3-inbox="wide"] .kB3qhq_logoRow .kB3qhq_brand { display:flex; align-items:center; flex:1; min-width:0; container-type:inline-size; }
-      html[data-t3-inbox="wide"] .kB3qhq_logoRow .kB3qhq_brandIdentity { height:18px; gap:4px; }
-      html[data-t3-inbox="wide"] .kB3qhq_logoRow .kB3qhq_brandMark { display:none; }
-      html[data-t3-inbox="wide"] .kB3qhq_logoRow .kB3qhq_brandMark svg { display:block; width:16px; height:16px; }
-      html[data-t3-inbox="wide"] .kB3qhq_logoRow .kB3qhq_brandName { height:18px; font-size:13px; line-height:18px; letter-spacing:0.02em; }
-      html[data-t3-inbox="wide"] .kB3qhq_logoRow .kB3qhq_brandName svg { display:block; height:18px; width:auto; overflow:visible; }
-      html[data-t3-inbox="wide"] .kB3qhq_logoRow .kB3qhq_brandName svg > rect { display:none; }
-      html[data-t3-inbox="wide"] .kB3qhq_logoRow .kB3qhq_brandName svg > g[clip-path*="badge"] { clip-path:none; transform-box:fill-box; transform-origin:left bottom; transform:translate(-5.5px, 2.3px) scale(1.24); }
-      html[data-t3-inbox="wide"] .kB3qhq_logoRow .kB3qhq_brandName svg > g[clip-path*="badge"] path { fill:var(--dsw-alias-label-secondary); }
-      html[data-t3-inbox="wide"] body[data-ds-dark-theme] .kB3qhq_logoRow .kB3qhq_brandName svg > g[clip-path*="badge"] path { fill:color-mix(in srgb, var(--dsw-alias-label-primary) 58%, transparent); }
-      html[data-t3-inbox="wide"] .kB3qhq_logoRow .kB3qhq_fallbackBrandName { font-size:13px; line-height:18px; }
-      html[data-t3-inbox="wide"] .kB3qhq_logoRow .kB3qhq_localBuildBrand { height:18px; }
-      @container (max-width: 120px) { html[data-t3-inbox="wide"] .kB3qhq_logoRow .kB3qhq_brandMark { display:inline-flex; } html[data-t3-inbox="wide"] .kB3qhq_logoRow .kB3qhq_brandName { display:none; } }
-      html[data-t3-inbox="wide"] .kB3qhq_regionArea { flex:1; min-height:0; margin:0 calc(-1 * var(--dsh-sidebar-inline-padding, 8px)) -6px; padding:0; }
-      html[data-t3-inbox="wide"] .kB3qhq_scrollRegion { margin:0 calc(-1 * var(--dsh-sidebar-inline-padding, 8px)) -6px; container-type:normal; }
-      html[data-t3-inbox="wide"] .kB3qhq_scrollArea { display:flex; flex-direction:column; flex:1; min-height:0; margin:0; padding:0; overflow:hidden; }
-      html[data-t3-inbox="wide"] .kB3qhq_scrollArea::before,
-      html[data-t3-inbox="wide"] .kB3qhq_scrollArea::after { display:none !important; }
-      html[data-t3-inbox="wide"] .kB3qhq_scrollRegion .kB3qhq_regionArea { flex:1; min-height:0; margin:0; padding:0; }
-      html[data-t3-inbox="wide"][data-t3-inbox-nav="off"] .kB3qhq_panelList { display:none !important; }
-      html[data-t3-inbox="wide"][data-t3-inbox-nav="on"] .kB3qhq_panelList { margin:0; padding:6px var(--dsh-sidebar-inline-padding, 8px) 4px; }
-      /* Newer DSH sidebar CSS-module hash (.wtg9ga_*), where wordmark SVG viewBox starts at x=26 (whale clips unless brandMark stays visible). */
-      html[data-t3-inbox="wide"] .wtg9ga_topStrip { height:44px; padding:6px 12px 0; }
-      html[data-t3-inbox="wide"] .wtg9ga_logoRow { height:40px; padding:4px 4px 4px 8px; margin:0; gap:6px; background:transparent; }
-      html[data-t3-inbox="wide"] .wtg9ga_topStrip + .wtg9ga_logoRow { position:relative; z-index:1; height:44px; margin:-44px calc(44px - var(--dsh-sidebar-inline-padding, 8px)) 0 calc(88px - var(--dsh-sidebar-inline-padding, 8px)); padding:6px 0 0; }
-      html[data-t3-inbox="wide"][data-fullscreen] .wtg9ga_topStrip + .wtg9ga_logoRow { margin:-44px calc(12px - var(--dsh-sidebar-inline-padding, 8px)) 0 calc(48px - var(--dsh-sidebar-inline-padding, 8px)); }
-      html[data-t3-inbox="wide"] .wtg9ga_logoRow .wtg9ga_brand { display:flex; align-items:center; flex:1; min-width:0; container-type:inline-size; }
-      html[data-t3-inbox="wide"] .wtg9ga_logoRow .wtg9ga_brandIdentity { height:18px; gap:4px; }
-      html[data-t3-inbox="wide"] .wtg9ga_logoRow .wtg9ga_brandMark { display:inline-flex; }
-      html[data-t3-inbox="wide"] .wtg9ga_logoRow .wtg9ga_brandMark svg { display:block; width:16px; height:16px; }
-      html[data-t3-inbox="wide"] .wtg9ga_logoRow .wtg9ga_brandName { height:18px; font-size:13px; line-height:18px; letter-spacing:0.02em; }
-      html[data-t3-inbox="wide"] .wtg9ga_logoRow .wtg9ga_brandName svg { display:block; height:18px; width:auto; overflow:visible; }
-      html[data-t3-inbox="wide"] .wtg9ga_logoRow .wtg9ga_brandName svg > rect { display:none; }
-      html[data-t3-inbox="wide"] .wtg9ga_logoRow .wtg9ga_brandName svg > g[clip-path*="whale"] { display:none; }
-      html[data-t3-inbox="wide"] .wtg9ga_logoRow .wtg9ga_brandName svg > g[clip-path*="badge"] { clip-path:none; transform-box:fill-box; transform-origin:left bottom; transform:translate(-5.5px, 2.3px) scale(1.24); }
-      html[data-t3-inbox="wide"] .wtg9ga_logoRow .wtg9ga_brandName svg > g[clip-path*="badge"] path { fill:var(--dsw-alias-label-secondary); }
-      html[data-t3-inbox="wide"] body[data-ds-dark-theme] .wtg9ga_logoRow .wtg9ga_brandName svg > g[clip-path*="badge"] path { fill:color-mix(in srgb, var(--dsw-alias-label-primary) 58%, transparent); }
-      html[data-t3-inbox="wide"] .wtg9ga_logoRow .wtg9ga_fallbackBrandName { font-size:13px; line-height:18px; }
-      html[data-t3-inbox="wide"] .wtg9ga_logoRow .wtg9ga_localBuildBrand { height:18px; }
-      @container (max-width: 120px) { html[data-t3-inbox="wide"] .wtg9ga_logoRow .wtg9ga_brandMark { display:inline-flex; } html[data-t3-inbox="wide"] .wtg9ga_logoRow .wtg9ga_brandName { display:none; } }
-      html[data-t3-inbox="wide"] .wtg9ga_regionArea { flex:1; min-height:0; margin:0 calc(-1 * var(--dsh-sidebar-inline-padding, 8px)) -6px; padding:0; }
-      html[data-t3-inbox="wide"] .wtg9ga_scrollRegion { margin:0 calc(-1 * var(--dsh-sidebar-inline-padding, 8px)) -6px; container-type:normal; }
-      html[data-t3-inbox="wide"] .wtg9ga_scrollArea { display:flex; flex-direction:column; flex:1; min-height:0; margin:0; padding:0; overflow:hidden; }
-      html[data-t3-inbox="wide"] .wtg9ga_scrollArea::before,
-      html[data-t3-inbox="wide"] .wtg9ga_scrollArea::after { display:none !important; }
-      html[data-t3-inbox="wide"] .wtg9ga_scrollRegion .wtg9ga_regionArea { flex:1; min-height:0; margin:0; padding:0; }
-      html[data-t3-inbox="wide"][data-t3-inbox-nav="off"] .wtg9ga_panelList { display:none !important; }
-      html[data-t3-inbox="wide"][data-t3-inbox-nav="on"] .wtg9ga_panelList { margin:0; padding:6px var(--dsh-sidebar-inline-padding, 8px) 4px; }
+        :is(.t3i-root[data-wide="true"],.kB3qhq_root,.wtg9ga_root,.hHd-Xa_root,${hostCls('topStrip')},${hostCls('panelList')}) { background-color:var(--t3i-sidebar-background); }
+      html[data-t3-inbox="wide"]:is([data-t3-inbox-background="t3"],[data-t3-inbox-background="custom"])
+        ${hostCls('root')}:has(${hostCls('regionArea')},${hostCls('panelList')}) { background-color:var(--t3i-sidebar-background); }
+      html[data-t3-inbox="wide"] ${hostCls('topStrip')} { height:44px; padding:6px 12px 0; }
+      html[data-t3-inbox="wide"] ${hostCls('logoRow')} { height:40px; padding:4px 4px 4px 8px; margin:0; gap:6px; background:transparent; }
+      html[data-t3-inbox="wide"] ${hostCls('topStrip')} + ${hostCls('logoRow')} { position:relative; z-index:1; height:44px; margin:-44px calc(44px - var(--dsh-sidebar-inline-padding, 8px)) 0 calc(88px - var(--dsh-sidebar-inline-padding, 8px)); padding:6px 0 0; }
+      html[data-t3-inbox="wide"][data-fullscreen] ${hostCls('topStrip')} + ${hostCls('logoRow')} { margin:-44px calc(12px - var(--dsh-sidebar-inline-padding, 8px)) 0 calc(48px - var(--dsh-sidebar-inline-padding, 8px)); }
+      html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('brand')} { display:flex; align-items:center; flex:1; min-width:0; container-type:inline-size; }
+      html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('brandIdentity')} { height:18px; gap:4px; }
+      html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('brandMark')} { display:inline-flex; }
+      html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('brandMark')} svg { display:block; width:16px; height:16px; }
+      html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('brandName')} { height:18px; font-size:13px; line-height:18px; letter-spacing:0.02em; }
+      html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('brandName')} svg { display:block; height:18px; width:auto; overflow:visible; }
+      html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('brandName')} svg > rect { display:none; }
+      html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('brandName')} svg > g[clip-path*="whale"] { display:none; }
+      html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('brandName')} svg > g[clip-path*="badge"] { clip-path:none; transform-box:fill-box; transform-origin:left bottom; transform:translate(-5.5px, 2.3px) scale(1.24); }
+      html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('brandName')} svg > g[clip-path*="badge"] path { fill:var(--dsw-alias-label-secondary); }
+      html[data-t3-inbox="wide"] body[data-ds-dark-theme] ${hostCls('logoRow')} ${hostCls('brandName')} svg > g[clip-path*="badge"] path { fill:color-mix(in srgb, var(--dsw-alias-label-primary) 58%, transparent); }
+      html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('fallbackBrandName')} { font-size:13px; line-height:18px; }
+      html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('localBuildBrand')} { height:18px; }
+      @container (max-width: 120px) { html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('brandMark')} { display:inline-flex; } html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('brandName')} { display:none; } }
+      html[data-t3-inbox="wide"] ${hostCls('regionArea')} { flex:1; min-height:0; margin:0 calc(-1 * var(--dsh-sidebar-inline-padding, 8px)) -6px; padding:0; }
+      html[data-t3-inbox="wide"] ${hostCls('scrollRegion')} { margin:0 calc(-1 * var(--dsh-sidebar-inline-padding, 8px)) -6px; container-type:normal; }
+      html[data-t3-inbox="wide"] ${hostCls('scrollArea')} { display:flex; flex-direction:column; flex:1; min-height:0; margin:0; padding:0; overflow:hidden; }
+      html[data-t3-inbox="wide"] ${hostCls('scrollArea')}::before,
+      html[data-t3-inbox="wide"] ${hostCls('scrollArea')}::after { display:none !important; }
+      html[data-t3-inbox="wide"] ${hostCls('scrollRegion')} ${hostCls('regionArea')} { flex:1; min-height:0; margin:0; padding:0; }
+      html[data-t3-inbox="wide"][data-t3-inbox-nav="off"] ${hostCls('panelList')} { display:none !important; }
+      html[data-t3-inbox="wide"][data-t3-inbox-nav="on"] ${hostCls('panelList')} { margin:0; padding:6px var(--dsh-sidebar-inline-padding, 8px) 4px; }
       .t3i-sidebar-switch-icon { display:block; }
     `;
 
@@ -3138,7 +3109,7 @@ window.__ModuleLoader__.load({
         })),
         home:Boolean(document.querySelector('.t3i-home')),
         styleInstalled:Boolean(document.querySelector('style[data-t3-inbox]')),
-        modeButtons:[...document.querySelectorAll('.kB3qhq_panelRow:has(.t3i-sidebar-switch-icon), .wtg9ga_panelRow:has(.t3i-sidebar-switch-icon)')].map((element) => ({visible:element.getClientRects().length>0,label:element.getAttribute('aria-label')})),
+        modeButtons:[...new Set([...document.querySelectorAll('.t3i-sidebar-switch-icon')].map((icon) => icon.closest?.(hostCls('panelRow'))).filter(Boolean))].map((element) => ({visible:element.getClientRects().length>0,label:element.getAttribute('aria-label')})),
         wide:view.wide,
         viewport:typeof window === 'undefined' ? null : {width:window.innerWidth,height:window.innerHeight,screenX:window.screenX,screenY:window.screenY,outerHeight:window.outerHeight},
         visibility:document.visibilityState,
@@ -8092,13 +8063,18 @@ window.__ModuleLoader__.load({
           if (windowBlurred) return false;
           if (typeof document === 'undefined') return true;
           if (document.visibilityState === 'hidden') return false;
-          if (typeof document.hasFocus === 'function') {
-            const ua = typeof window !== 'undefined' ? (window.navigator?.userAgent ?? '') : '';
-            const isJsdom = /jsdom/i.test(ua);
-            const hasCustomHasFocus = Object.prototype.hasOwnProperty.call(document, 'hasFocus');
-            if ((!isJsdom || hasCustomHasFocus) && !document.hasFocus()) return false;
-          }
+          if (typeof document.hasFocus === 'function' && !document.hasFocus()) return false;
           return true;
+        };
+        const visitTimestampFor = (card) => Math.max(Date.now(), Number.isFinite(card?.result?.time) ? card.result.time : 0);
+        const markActiveViewedIfFocused = ({ onlyIfUnread = false } = {}) => {
+          if (!active || !isWindowActivelyViewed()) return;
+          const snapNow = store.getSnapshot();
+          if (snapNow.panelKey !== 'conversation' || !snapNow.currentSessionId) return;
+          const viewedCard = snapNow.remote?.cards?.find((item) => item.sessionId === snapNow.currentSessionId);
+          if (viewedCard?.manualUnread) return;
+          if (onlyIfUnread && (!viewedCard || !runtime.isUnread(viewedCard))) return;
+          runtime.markVisited(snapNow.currentSessionId, visitTimestampFor(viewedCard));
         };
         const acceptSnapshot = (snapshot) => {
           const current = store.getSnapshot().remote;
@@ -8334,8 +8310,13 @@ window.__ModuleLoader__.load({
             let owner = null;
             const pending = current.pendingNavigation;
             if (pending && pending.signature === signature) owner = {operationId:pending.operationId,origin:pending.origin,signature,epoch};
-            // Close the previous visit at navigation time, including results still in transit.
-            const visitPatch = advanceVisits(current.visited,[current.currentSessionId,sessionId],Date.now());
+            // Close the previous visit at navigation time, including results still in transit or slight clock skew.
+            const cards = current.remote?.cards ?? [];
+            const maxResultAt = [current.currentSessionId, sessionId]
+              .map((id) => cards.find((item) => item.sessionId === id)?.result?.time)
+              .filter(Number.isFinite)
+              .reduce((acc, time) => Math.max(acc, time), 0);
+            const visitPatch = advanceVisits(current.visited,[current.currentSessionId,sessionId],Math.max(Date.now(), maxResultAt));
             store.set({panelSignature:signature,panelKey,currentSessionId:sessionId,navigationEpoch:epoch,navigationOwner:owner,pendingNavigation:null,...visitPatch});
             if (sessionId) quietOpenHousekeeping(sessionId);
           },
@@ -8462,9 +8443,13 @@ window.__ModuleLoader__.load({
             store.set({mode:nextMode,selectedIds:[],anchorId:null,viewRevision:current.viewRevision+1,pendingNavigation:null,navigationOwner:null});
             if (restoreFocus) window.requestAnimationFrame?.(() => {
               if (!active || store.getSnapshot().mode !== nextMode) return;
-              const nativeRow = 'button.kB3qhq_panelRow:has(.t3i-sidebar-switch-icon), button.wtg9ga_panelRow:has(.t3i-sidebar-switch-icon)';
-              const controls = [nativeRow,'.kB3qhq_panelList button[aria-haspopup="menu"], .wtg9ga_panelList button[aria-haspopup="menu"]','.t3i-settings-trigger'];
-              const next = controls.map((selector) => document.querySelector(selector)).find((button) => button?.getClientRects().length);
+              const nativeRow = document.querySelector('.t3i-sidebar-switch-icon')?.closest?.(`button${hostCls('panelRow')}`);
+              const controls = [
+                nativeRow,
+                document.querySelector(`${hostCls('panelList')} button[aria-haspopup="menu"]`),
+                document.querySelector('.t3i-settings-trigger'),
+              ];
+              const next = controls.find((button) => button?.getClientRects().length);
               next?.focus({preventScroll:true});
             });
           },
@@ -8597,11 +8582,7 @@ window.__ModuleLoader__.load({
                 latest.revision !== startedRevision,
               );
               if (!staleWhileWaiting) acceptSnapshot(result.value);
-              const snapNow = store.getSnapshot();
-              if (snapNow.panelKey === 'conversation' && snapNow.currentSessionId && isWindowActivelyViewed()) {
-                const viewedCard = snapNow.remote?.cards?.find((item) => item.sessionId === snapNow.currentSessionId);
-                if (!viewedCard?.manualUnread) runtime.markVisited(snapNow.currentSessionId);
-              }
+              markActiveViewedIfFocused();
             }
           },
           async pin(card,pinned,opts = {}) {
@@ -8798,8 +8779,7 @@ window.__ModuleLoader__.load({
               if (!skipSync && (!postActCard || postActCard.revision !== answer.revision)) {
                 await runtime.syncSnapshot();
               } else {
-                const currentSessionId = store.getSnapshot().currentSessionId;
-                if (currentSessionId) runtime.markVisited(currentSessionId);
+                markActiveViewedIfFocused();
               }
               if (!active || lifetime.signal.aborted) return { committed:false };
               if (!deferClearPending) clearPending(target.sessionId);
@@ -9305,20 +9285,30 @@ window.__ModuleLoader__.load({
               const initial = await inboxRemote(ctx).snapshot({},controller.signal);
               if (!initial.ok) throw initial.error;
               if (!initial.value || initial.value.schemaVersion !== 1 || !Array.isArray(initial.value.cards)) throw new Error('Invalid Inbox snapshot');
-              retryAttempt = 0;
-              refreshErrorShown = false;
+              if (initial.value.phase === 'ready') {
+                retryAttempt = 0;
+                refreshErrorShown = false;
+              }
               if (active && !controller.signal.aborted) acceptSnapshot(initial.value);
               const stream = inboxRemote(ctx).follow({},controller.signal);
+              let streamFrames = 0;
               for await (const snapshot of stream) {
                 if (!active || controller.signal.aborted) break;
                 if (!snapshot || snapshot.schemaVersion !== 1 || !Array.isArray(snapshot.cards)) throw new Error('Invalid Inbox snapshot');
+                streamFrames += 1;
                 retryAttempt = 0;
                 refreshErrorShown = false;
                 acceptSnapshot(snapshot);
               }
               if (active && !controller.signal.aborted) {
-                retryAttempt = 0;
-                retry = setTimeout(() => connect(true), 500);
+                if (streamFrames > 0) {
+                  retryAttempt = 0;
+                  retry = setTimeout(() => connect(true), 500);
+                } else {
+                  retryAttempt += 1;
+                  const delayMs = Math.min(5000, 500 * (2 ** Math.min(retryAttempt - 1, 4)));
+                  retry = setTimeout(() => connect(true), delayMs);
+                }
               }
             } catch (error) {
               if (active && !controller.signal.aborted) {
@@ -9476,6 +9466,75 @@ window.__ModuleLoader__.load({
           const unsubscribe = store.subscribe(reconcile);
           return () => { unsubscribe(); disposeBrowser?.(); };
         },'t3-inbox: native browser restoration');
+        ctx.effect(() => {
+          if (typeof document === 'undefined' || !document.body) return () => {};
+          let host = null;
+          let activeToastId = null;
+          let timer = null;
+          const clear = () => {
+            if (timer) { clearTimeout(timer); timer = null; }
+            activeToastId = null;
+            if (host) { host.remove(); host = null; }
+          };
+          const svgEl = (tag, attrs) => {
+            const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
+            for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
+            return el;
+          };
+          const sync = () => {
+            const current = store.getSnapshot();
+            const toast = current.mode === 'inbox' && !hasUsableRemote(current) ? current.errorToast : null;
+            if (!toast) { clear(); return; }
+            if (toast.id === activeToastId && host?.isConnected) return;
+            clear();
+            activeToastId = toast.id;
+            const t = (key) => translate(runtime.locale(), key);
+            const viewport = document.createElement('div');
+            viewport.className = 't3i-toast-viewport';
+            viewport.dataset.t3iDetachedToast = 'true';
+            const card = document.createElement('div');
+            card.className = 't3i-toast';
+            card.setAttribute('role', 'alert');
+            card.setAttribute('aria-live', 'assertive');
+            const iconWrap = document.createElement('span');
+            iconWrap.className = 't3i-toast-icon';
+            const alertSvg = svgEl('svg', { width: 16, height: 16, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': 2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' });
+            alertSvg.append(
+              svgEl('circle', { cx: 12, cy: 12, r: 10 }),
+              svgEl('line', { x1: 12, y1: 8, x2: 12, y2: 12 }),
+              svgEl('line', { x1: 12, y1: 16, x2: 12.01, y2: 16 }),
+            );
+            iconWrap.append(alertSvg);
+            const body = document.createElement('div');
+            body.className = 't3i-toast-body';
+            const title = document.createElement('div');
+            title.className = 't3i-toast-title';
+            title.textContent = toast.title ?? '';
+            body.append(title);
+            if (toast.description) {
+              const desc = document.createElement('div');
+              desc.className = 't3i-toast-desc';
+              desc.textContent = toast.description;
+              body.append(desc);
+            }
+            const close = document.createElement('button');
+            close.type = 'button';
+            close.className = 't3i-toast-close';
+            close.setAttribute('aria-label', t('dismiss'));
+            const closeSvg = svgEl('svg', { width: 14, height: 14, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': 2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' });
+            closeSvg.append(svgEl('path', { d: 'M18 6 6 18' }), svgEl('path', { d: 'm6 6 12 12' }));
+            close.append(closeSvg);
+            close.addEventListener('click', () => runtime.dismissError(toast.id));
+            card.append(iconWrap, body, close);
+            viewport.append(card);
+            document.body.append(viewport);
+            host = viewport;
+            timer = setTimeout(() => runtime.dismissError(toast.id), 6000);
+          };
+          sync();
+          const unsubscribe = store.subscribe(sync);
+          return () => { unsubscribe(); clear(); };
+        }, 't3-inbox: detached startup error toast');
         ctx.slots.inject('main',() => ctx.slots.register({name:'main',key:INBOX_PANEL_ID,locale:NS,inject:() => ({inbox:runtime})},InboxPanelLauncher));
         ctx.slots.inject('sidebar.panellist',() => {
           let mode = store.getSnapshot().mode;
@@ -9748,15 +9807,7 @@ window.__ModuleLoader__.load({
         }, 't3-inbox: undo shortcut');
         ctx.effect(() => {
           if (typeof window === 'undefined' || typeof document === 'undefined') return () => {};
-          const markActiveOnReturn = () => {
-            if (!active || !isWindowActivelyViewed()) return;
-            const snap = store.getSnapshot();
-            if (snap.panelKey !== 'conversation' || !snap.currentSessionId) return;
-            const viewed = snap.remote?.cards?.find((item) => item.sessionId === snap.currentSessionId);
-            if (!viewed || viewed.manualUnread || !runtime.isUnread(viewed)) return;
-            const at = Math.max(Date.now(), viewed.result?.time ?? 0);
-            runtime.markVisited(viewed.sessionId, at);
-          };
+          const markActiveOnReturn = () => markActiveViewedIfFocused({ onlyIfUnread: true });
           const onBlur = () => { windowBlurred = true; };
           const onFocus = () => { windowBlurred = false; markActiveOnReturn(); };
           if (typeof window.addEventListener === 'function') {

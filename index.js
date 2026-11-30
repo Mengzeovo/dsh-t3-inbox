@@ -248,12 +248,26 @@ export default class T3InboxService extends TypertRemoteService {
       }
       this.scheduleCardRefresh(session.id);
     }, { global: true });
+    const scheduleOrRefresh = (sessionId) => {
+      if (sessionId) this.scheduleCardRefresh(sessionId);
+      else this.requestRefresh();
+    };
     ctx.on('session/created', () => this.requestRefresh(), { global: true });
     ctx.on('session/disposed', () => this.requestRefresh(), { global: true });
-    ctx.on('agent/status', () => this.requestRefresh(), { global: true });
-    ctx.on('agent/created', ({ agent }) => { this.ownerEpochs.set(agent.id, randomUUID()); this.requestRefresh(); }, { global: true });
-    ctx.on('agent/disposed', ({ agent }) => { this.ownerEpochs.set(agent.id, randomUUID()); this.requestRefresh(); }, { global: true });
-    for (const event of ['api-session/added', 'api-session/status', 'api-session/error', 'api-session/removed', 'subagent/start', 'subagent/end']) ctx.on(event, () => this.requestRefresh());
+    ctx.on('agent/status', (payload) => scheduleOrRefresh(payload?.agent?.id ?? payload?.sessionId ?? null), { global: true });
+    ctx.on('agent/created', (payload) => {
+      const id = payload?.agent?.id ?? null;
+      if (id) this.ownerEpochs.set(id, randomUUID());
+      scheduleOrRefresh(id);
+    }, { global: true });
+    ctx.on('agent/disposed', (payload) => {
+      const id = payload?.agent?.id ?? null;
+      if (id) this.ownerEpochs.set(id, randomUUID());
+      scheduleOrRefresh(id);
+    }, { global: true });
+    ctx.on('api-session/status', (sessionId) => scheduleOrRefresh(typeof sessionId === 'string' ? sessionId : sessionId?.sessionId ?? null));
+    ctx.on('api-session/error', (sessionId) => scheduleOrRefresh(typeof sessionId === 'string' ? sessionId : sessionId?.sessionId ?? null));
+    for (const event of ['api-session/added', 'api-session/removed', 'subagent/start', 'subagent/end']) ctx.on(event, () => this.requestRefresh());
     // Build the initial cold baseline in the background so enabling/reloading the plugin finishes
     // immediately instead of blocking Cordis/DSH; follow() pushes `phase: 'ready'` once built.
     void this.refresh();
@@ -457,7 +471,7 @@ export default class T3InboxService extends TypertRemoteService {
     const live = this.ctx.sessions.get(sessionId);
     const updatedAt = this.sessionUpdatedAt?.get(sessionId) ?? null;
     let cached = live ? undefined : this.memberCache.get(sessionId);
-    if (cached && updatedAt != null && cached.updatedAt != null && cached.updatedAt !== updatedAt) cached = undefined;
+    if (cached && updatedAt != null && cached.updatedAt !== updatedAt) cached = undefined;
     if (!cached) {
       if (live) {
         cached = { progress: this.projection.stateOf(live), header: live.header, updatedAt };
@@ -702,8 +716,18 @@ export default class T3InboxService extends TypertRemoteService {
     if (this.refresh !== T3InboxService.prototype.refresh) return this.refresh();
     if (this.currentSnapshot?.phase !== 'ready' || !this.rootSummaries?.has(sessionId)) return this.refresh();
     this.refreshGatewayPendingSeeds();
+    const priorTree = this.treeCache?.get(sessionId);
+    const priorCard = this.currentSnapshot?.cards?.find((item) => item.sessionId === sessionId);
+    const descendantIds = new Set([
+      ...(priorTree?.descendants?.filter((item) => item.kind === 'child').map((item) => item.id) ?? []),
+      ...(priorCard?.members?.slice(1).map((member) => member?.sessionId).filter(Boolean) ?? []),
+    ]);
     this.treeCache?.delete(sessionId);
     this.coldStateCache?.delete(sessionId);
+    for (const childId of descendantIds) {
+      this.coldStateCache?.delete(childId);
+      this.memberCache?.delete(childId);
+    }
     const updatedCard = await this.buildCard(this.rootSummaries.get(sessionId), createLimiter(2), null, null);
     if (signal?.aborted) return;
     const latestCards = this.currentSnapshot?.cards ?? [];

@@ -924,3 +924,77 @@ test('cold tree/state caches avoid redundant reads and initialEnrolledAt keeps f
   assert.equal(fastCard.newResult, true);
 });
 
+test('agent/status and api-session/status coalesce with session/event into O(1) single-card refresh, and cold caches invalidate null updatedAt and descendants', async () => {
+  const listeners = new Map();
+  let childRunning = false;
+  let observeChildCount = 0;
+  let observeRootCount = 0;
+  const { service, counts, resetCounts } = createIncrementalServiceHarness(['root-1', 'root-2'], {
+    stateById: {
+      'root-1': { active: true, running: false, queue: [], pendingInput: [] },
+      'root-2': { active: false, running: false, queue: null, pendingInput: [] },
+    },
+  });
+  const origOn = service.ctx.on;
+  service.ctx.on = (name, fn, opts) => {
+    listeners.set(name, fn);
+    return origOn(name, fn, opts);
+  };
+  service.ctx.subagents.listDescendants = async (id) => {
+    counts.tree += 1;
+    return id === 'root-1' ? [{ kind: 'child', id: 'child-1', label: 'worker' }] : [];
+  };
+  const origState = service.ctx.sessionController.state;
+  service.ctx.sessionController.state = async ({ sessionId }) => {
+    if (sessionId === 'child-1') {
+      counts.member += 1;
+      return childRunning
+        ? { active: true, running: true, queue: [], pendingInput: [] }
+        : { active: false, running: false, queue: null, pendingInput: [] };
+    }
+    return origState({ sessionId });
+  };
+  const origObserve = service.ctx.sessionQuery.observeSession;
+  service.ctx.sessionQuery.observeSession = async (id) => {
+    if (id === 'root-2') observeRootCount += 1;
+    if (id === 'child-1') observeChildCount += 1;
+    return origObserve(id);
+  };
+  const origList = service.ctx.sessionController.list;
+  service.ctx.sessionController.list = async () => {
+    const base = await origList();
+    return {
+      items: [
+        ...base.items,
+        { sessionId: 'child-1', origin: 'subagent', blank: false, updatedAt: 1000, cwd: '/child-1', projections: { values: { title: { title: 'child-1' } } } },
+      ],
+    };
+  };
+
+  await service[Service.init]();
+  await service.refreshing;
+
+  // 1. session/event + agent/status + api-session/status for a known root coalesce into one O(1) card refresh (0 full list scans).
+  resetCounts();
+  listeners.get('session/event')({ id: 'root-1', header: { id: 'root-1' } }, { type: 'turn/end', seq: 20, time: 2000 });
+  listeners.get('agent/status')({ agent: { id: 'root-1' }, status: 'idle' });
+  listeners.get('api-session/status')('root-1', false);
+  await service.cardRefreshFlush;
+  assert.equal(counts.list, 0, 'turn/end + agent/status + api-session/status must not trigger full list scan');
+  assert.equal(counts.tree, 1, 'coalesces into a single root-1 tree refresh');
+
+  // 2. refreshSessionCard invalidates descendant coldStateCache and memberCache even when sessionUpdatedAt has not advanced.
+  childRunning = true;
+  const beforeChildObserve = observeChildCount;
+  await service.refreshSessionCard('root-1');
+  assert.ok(observeChildCount > beforeChildObserve, 'descendant memberCache is cleared on refreshSessionCard');
+  assert.equal(service.currentSnapshot.cards.find((c) => c.sessionId === 'root-1').running, true);
+
+  // 3. memberCache entries written with updatedAt:null invalidate once a non-null updatedAt is known.
+  service.memberCache.set('root-2', { progress: progress('root-2'), header: { id: 'root-2' }, updatedAt: null });
+  const beforeRootObserve = observeRootCount;
+  await service.readMember('root-2', 'root-2', new AbortController().signal);
+  assert.ok(observeRootCount > beforeRootObserve, 'null updatedAt memberCache entry refreshes when listing updatedAt is non-null');
+});
+
+
