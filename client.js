@@ -1,5 +1,5 @@
 window.__ModuleLoader__.load({
-  id: 'dsh-t3-inbox',
+  id: 'dsh-t3-inbox-plus',
   factory(require) {
     const React = require('react');
     const { z } = require('zod');
@@ -8,13 +8,79 @@ window.__ModuleLoader__.load({
       catch { return {}; }
     })();
     const h = React.createElement;
-    const INBOX_SETTINGS_ID = 't3-inbox-threads';
-    const INBOX_PANEL_ID = 't3-inbox';
-    const SIDEBAR_APPEARANCE_KEY = 'dsh-t3-inbox:sidebar-appearance';
-    const GLOBAL_PANELS_KEY = 'dsh-t3-inbox:global-panels';
+    const INBOX_SETTINGS_ID = 't3-inbox-plus-threads';
+    const INBOX_PANEL_ID = 't3-inbox-plus';
+    const SOMA_PANEL_TARGETS = [
+      { id: 'soma', workbenchUrl: '/api/soma/workbench', fallbackLabel: 'Soma' },
+      { id: 'superagent-p0', workbenchUrl: '/api/superagent-p0/workbench', fallbackLabel: 'Superagent' },
+    ];
+    const SOMA_POLL_MS = 10000;
+    const SOMA_FAILED_ACK_GRACE_MS = 24 * 60 * 60_000;
+    const SOMA_PA_ID_PREFIXES = ['soma-pa-', 'superagent-pa-'];
+    const SOMA_PA_CWD_RE = /(?:^|[\\/])(?:soma[\\/]soma-pa|superagent[\\/]superagent-pa)(?:[\\/]?)$/i;
+    const SIDEBAR_APPEARANCE_KEY = 'dsh-t3-inbox-plus:sidebar-appearance';
+    const GLOBAL_PANELS_KEY = 'dsh-t3-inbox-plus:global-panels';
     const MAX_FOOTER_PANELS = 3;
+    // Opened from the footer More menu only; their footer seat stays empty instead of being refilled.
+    const FOOTER_MENU_PANEL_IDS = new Set(['dsh-market']);
     const DEFAULT_SIDEBAR_APPEARANCE = { mode:'auto', light:'#fafafa', dark:'#000000' };
-    const NS = 'dsh-t3-inbox';
+    const NS = 'dsh-t3-inbox-plus';
+    const SESSION_DRAG_TYPE = 'application/x-dsh-session';
+    const DRAG_INTERACTIVE_SELECTOR = 'button, input, select, textarea, a, [role="menuitem"], .t3i-actions, .t3i-tip-host, .t3i-pin, .t3i-slim-action, .t3i-snooze-action, .t3i-status-slot-actions, [data-interactive="true"]';
+
+    function isSomaPaSession(item) {
+      if (!item || typeof item !== 'object') return false;
+      const id = typeof item.sessionId === 'string' ? item.sessionId : '';
+      if (SOMA_PA_ID_PREFIXES.some((prefix) => id.startsWith(prefix))) return true;
+      const cwd = typeof item.cwd === 'string' ? item.cwd : '';
+      return Boolean(cwd && SOMA_PA_CWD_RE.test(cwd));
+    }
+
+    function computeSomaBadge(data) {
+      if (!data || typeof data !== 'object' || data.ok === false) return null;
+      const dedup = (items) => {
+        const seen = new Set();
+        return (Array.isArray(items) ? items : []).filter((item) => {
+          if (!item || typeof item.id !== 'string' || seen.has(item.id)) return false;
+          seen.add(item.id);
+          return true;
+        });
+      };
+      const parseMs = (value) => (typeof value === 'string' && value ? Date.parse(value) : NaN);
+      const failedAtMs = (task) => {
+        const events = Array.isArray(task?.events) ? task.events : [];
+        for (let i = events.length - 1; i >= 0; i -= 1) {
+          if (events[i]?.status === 'failed') {
+            const ms = parseMs(events[i].createdAt);
+            if (Number.isFinite(ms)) return ms;
+          }
+        }
+        for (const raw of [task?.updatedAt, task?.createdAt]) {
+          const ms = parseMs(raw);
+          if (Number.isFinite(ms)) return ms;
+        }
+        return NaN;
+      };
+      const baselineMs = parseMs(data.failedAckBaselineAt);
+      const tasks = dedup(data.tasks);
+      const waitingBlockedEscalated = tasks.filter((task) => task.status === 'waiting' || task.status === 'blocked'
+        || (task.status === 'interrupted' && Boolean(task.interruption?.escalatedAt))).length;
+      const unackedFailed = tasks.filter((task) => {
+        if (task.status !== 'failed') return false;
+        if (typeof task.acknowledgedAt === 'string' && task.acknowledgedAt.length > 0) return false;
+        const failMs = failedAtMs(task);
+        if (Number.isFinite(baselineMs) && Number.isFinite(failMs) && failMs < baselineMs - SOMA_FAILED_ACK_GRACE_MS) return false;
+        return true;
+      }).length;
+      const toolApprovals = Array.isArray(data.pendingToolApprovals) ? data.pendingToolApprovals.length : 0;
+      const pendingDeployments = (Array.isArray(data.deployments) ? data.deployments : []).filter((item) => item?.status === 'pending').length;
+      const pendingProposals = dedup(data.proposals).filter((item) => item?.status === 'pending').length;
+      const brokenSchedules = dedup(data.schedules).filter((s) => (s.status === 'paused' && Boolean(s.pauseReason) && s.pauseReason !== 'operator')
+        || (s.status === 'active' && Boolean(s.lastSkip))).length;
+      const attention = waitingBlockedEscalated + toolApprovals + pendingDeployments + pendingProposals + unackedFailed + brokenSchedules;
+      const activeWorkers = Number.isSafeInteger(data.activeWorkers) && data.activeWorkers > 0 ? data.activeWorkers : 0;
+      return { attention, activeWorkers };
+    }
 
     const en = {
       inbox: 'Inbox',
@@ -36,10 +102,35 @@ window.__ModuleLoader__.load({
       filterWorkspaceSelected: 'Filter threads by project: {projects}',
       searchProjects: 'Search projects…',
       addProject: 'Add project',
+      newProject: 'New project',
+      existingProject: 'Existing project',
+      projectNameLabel: 'Project name (optional)',
+      projectNameDefault: 'Defaults to the main folder name',
+      projectFoldersLabel: 'Folders',
+      projectNameIncomplete: 'Project created, but the name was not saved. You can try renaming it later in the project list.',
+      projectDetailsIncomplete: 'Project created. Check the name and additional folders in the project list; they may not have been saved.',
+      addFolder: 'Add folder',
+      mainFolder: 'Main folder',
+      projectMakeMain: 'Set as main folder',
+      createProject: 'Create project',
+      creatingProject: 'Creating…',
+      invalidProjectFolder: 'Could not add project. Select an accessible main folder.',
+      editProject: 'Edit project',
+      projectFolderHint: 'Add one or more folders. The first is the main folder.',
+      chooseExistingProject: 'Select a project to add folders in its editor.',
+      duplicateFolder: 'This folder is already on the list.',
+      projectExists: 'This main folder belongs to an existing project. Its name and folders were not changed.',
+      projectFoldersIncomplete: 'Project created. Check the extra folders in the project editor; they may not have been saved.',
+      projectFoldersDenied: 'You can only create single-folder projects with your current permissions.',
       noProjects: 'No matching projects.',
       addProjectUnavailable: 'Add project is unavailable in this mode.',
       empty: 'No threads yet',
       emptySearch: 'No threads found',
+      messageSearchPending: 'Searching messages…',
+      messageSearchUnavailable: 'Message search unavailable. Showing local matches only.',
+      messageSearchIncomplete: 'Index incomplete. Search again later.',
+      messageSearchFailed: 'Message search failed. Try again.',
+      messageSearchMore: 'More results exist. Narrow your search.',
       clearSearch: 'Clear thread search',
       noProjectsYet: 'No projects yet',
       noThreadsYet: 'No threads yet',
@@ -102,6 +193,7 @@ window.__ModuleLoader__.load({
       errArchiveTitle: 'Failed to archive thread',
       errRefreshTitle: 'Unable to refresh threads',
       errActionGeneric: 'Something went wrong. Please try again.',
+      errEditWorkspaceDenied: 'You no longer have permission to edit this workspace.',
       errStaleContext: 'This thread changed before the action could complete. Please try again.',
       errRefreshDesc: 'Try again in a moment.',
       errSessionMissing: 'That thread is no longer available.',
@@ -160,6 +252,7 @@ window.__ModuleLoader__.load({
       wakeDays: '{count}d',
       actionBusy: 'An inbox action is already in progress',
       settleBusy: 'Settle is unavailable while the thread is working',
+      archiveBusy: 'Archive is unavailable while the thread is working',
       settleNeedsYou: 'Settle is unavailable while input is pending',
       settleNotReady: 'Nothing new to settle yet',
       snoozeNotReady: 'Snooze needs a complete idle thread with no queued work',
@@ -169,10 +262,13 @@ window.__ModuleLoader__.load({
       cmdPinThread: 'Toggle pin thread',
       cmdJumpThread: 'Jump to thread {index}',
       undoSettled: 'Settled',
+      undoArchived: 'Archived',
       undoSnoozed: 'Snoozed',
       undoUnpinned: 'Unpinned',
       undoSettledOne: 'Settled,',
       undoSettledMany: 'Settled {count},',
+      undoArchivedOne: 'Archived,',
+      undoArchivedMany: 'Archived {count},',
       undoSnoozedOne: 'Snoozed,',
       undoSnoozedMany: 'Snoozed {count},',
       undoUnpinnedOne: 'Unpinned,',
@@ -186,6 +282,18 @@ window.__ModuleLoader__.load({
       snoozeBatch: 'Snooze ({count})',
       markUnreadBatch: 'Mark unread ({count})',
       archiveBatch: 'Archive ({count})',
+      archiveSettledButton: 'Archive settled threads',
+      archiveSettledButtonCount: 'Archive settled threads ({count})',
+      archiveSettledTitle: 'Archive settled threads',
+      archiveSettledHelp: 'All settled threads are selected by default. Uncheck any you want to keep.',
+      archiveSettledHelpFiltered: 'Showing settled threads in the current project filter. Uncheck any you want to keep.',
+      archiveSettledSelectAll: 'Select all',
+      archiveSettledDeselectAll: 'Deselect all',
+      archiveSettledSelected: '{selected} of {total} selected',
+      archiveSettledEmpty: 'No settled threads to archive.',
+      archiveSettledConfirm: 'Archive ({count})',
+      archiveSettledConfirmZero: 'Archive',
+      archiveSettledSubmitting: 'Archiving…',
       sweepSettle: 'Settle',
       sweepUnsettle: 'Un-settle',
       sweepWake: 'Wake',
@@ -269,6 +377,22 @@ window.__ModuleLoader__.load({
       snoozeInMinuteFew: 'In {count} minutes',
       snoozeInHourFew: 'In {count} hours',
       snoozeInDayFew: 'In {count} days',
+      renameWorkspace: 'Rename workspace',
+      renameWorkspaceShort: 'Rename',
+      workspaceNameField: 'Workspace name',
+      workspaceNameConflict: 'A workspace named “{name}” already exists.',
+      deleteWorkspace: 'Delete workspace',
+      deleteWorkspaceDesc: 'This removes “{name}” from the workspace list. The folder and session logs will be kept. Its sessions will appear under Ungrouped.',
+      deleteWorkspacePending: 'Deleting workspace…',
+      renameProjectAria: 'Rename workspace {name}',
+      editProjectAria: 'Edit name and folders for workspace “{name}”',
+      deleteProjectAria: 'Delete workspace {name}',
+      settingsWorkspacesSection: 'Workspaces',
+      settingsWorkspacesLabel: 'Workspace folders',
+      settingsWorkspacesDesc: 'Manage folders shown in the sidebar. Deleting a workspace keeps local files and session logs.',
+      workspaceThreadsOne: '{count} thread',
+      workspaceThreadsOther: '{count} threads',
+      workspaceFolderCount: '{count} folders',
     };
     const zh = {
       inbox: '收件箱',
@@ -290,10 +414,35 @@ window.__ModuleLoader__.load({
       filterWorkspaceSelected: '按项目筛选会话：{projects}',
       searchProjects: '搜索项目…',
       addProject: '添加项目',
+      newProject: '新建项目',
+      existingProject: '已有项目',
+      projectNameLabel: '项目名称（可选）',
+      projectNameDefault: '默认使用主文件夹名',
+      projectFoldersLabel: '目录',
+      projectNameIncomplete: '项目已创建，但名称未能保存。请稍后在项目列表中修改名称。',
+      projectDetailsIncomplete: '项目已创建，但名称和附加文件夹可能未保存。请在项目列表中核对。',
+      addFolder: '添加文件夹',
+      mainFolder: '主目录',
+      projectMakeMain: '设为主目录',
+      createProject: '创建项目',
+      creatingProject: '正在创建…',
+      invalidProjectFolder: '添加项目失败：主目录不可用，请重新选择。',
+      editProject: '编辑项目',
+      projectFolderHint: '可多次添加文件夹，第一个文件夹是主目录。',
+      chooseExistingProject: '选择项目，在编辑窗口中添加文件夹。',
+      duplicateFolder: '此文件夹已添加。',
+      projectExists: '已有项目正在使用这个主目录，原有名称和文件夹均未更改。',
+      projectFoldersIncomplete: '项目已创建，但附加文件夹可能未保存。请在编辑项目时核对。',
+      projectFoldersDenied: '当前权限只允许创建单文件夹项目。',
       noProjects: '没有匹配的项目。',
       addProjectUnavailable: '当前模式下无法添加项目。',
       empty: '暂无会话',
       emptySearch: '未找到会话',
+      messageSearchPending: '正在搜索正文…',
+      messageSearchUnavailable: '正文搜索不可用，仅显示本地匹配。',
+      messageSearchIncomplete: '索引尚不完整，请稍后重新搜索。',
+      messageSearchFailed: '正文搜索失败，请重试。',
+      messageSearchMore: '还有更多结果，请缩小搜索范围。',
       clearSearch: '清除会话搜索',
       noProjectsYet: '暂无项目',
       noThreadsYet: '暂无会话',
@@ -356,6 +505,7 @@ window.__ModuleLoader__.load({
       errArchiveTitle: '归档会话失败',
       errRefreshTitle: '暂时无法刷新会话',
       errActionGeneric: '操作未能完成，请重试。',
+      errEditWorkspaceDenied: '你已没有编辑此工作区的权限。',
       errStaleContext: '会话状态已更新，请重试。',
       errRefreshDesc: '请稍后重试。',
       errSessionMissing: '该会话已不再可用。',
@@ -414,6 +564,7 @@ window.__ModuleLoader__.load({
       wakeDays: '{count} 天',
       actionBusy: '已有收件箱操作正在进行中',
       settleBusy: '会话运行中时无法收尾',
+      archiveBusy: '会话运行中时无法归档',
       settleNeedsYou: '有待处理输入时无法收尾',
       settleNotReady: '当前没有可收尾的新结果',
       snoozeNotReady: '暂缓需要完整且闲置、且没有排队工作的会话',
@@ -423,10 +574,13 @@ window.__ModuleLoader__.load({
       cmdPinThread: '置顶或取消置顶会话',
       cmdJumpThread: '跳转到第 {index} 个会话',
       undoSettled: '已收尾',
+      undoArchived: '已归档',
       undoSnoozed: '已暂缓',
       undoUnpinned: '已取消置顶',
       undoSettledOne: '已收尾，',
       undoSettledMany: '已收尾 {count} 个，',
+      undoArchivedOne: '已归档，',
+      undoArchivedMany: '已归档 {count} 个，',
       undoSnoozedOne: '已暂缓，',
       undoSnoozedMany: '已暂缓 {count} 个，',
       undoUnpinnedOne: '已取消置顶，',
@@ -440,6 +594,18 @@ window.__ModuleLoader__.load({
       snoozeBatch: '暂缓（{count}）',
       markUnreadBatch: '标为未读（{count}）',
       archiveBatch: '归档（{count}）',
+      archiveSettledButton: '批量归档已收尾会话',
+      archiveSettledButtonCount: '批量归档已收尾会话（{count}）',
+      archiveSettledTitle: '归档已收尾会话',
+      archiveSettledHelp: '默认全选所有已收尾会话，可取消勾选保留部分会话。',
+      archiveSettledHelpFiltered: '当前仅显示已筛选项目中的已收尾会话，可取消勾选保留部分会话。',
+      archiveSettledSelectAll: '全选',
+      archiveSettledDeselectAll: '取消全选',
+      archiveSettledSelected: '已选 {selected} / {total}',
+      archiveSettledEmpty: '当前没有已收尾的会话。',
+      archiveSettledConfirm: '一键归档（{count}）',
+      archiveSettledConfirmZero: '一键归档',
+      archiveSettledSubmitting: '归档中…',
       sweepSettle: '收尾',
       sweepUnsettle: '取消收尾',
       sweepWake: '唤醒',
@@ -523,6 +689,22 @@ window.__ModuleLoader__.load({
       snoozeInMinuteFew: '{count} 分钟后',
       snoozeInHourFew: '{count} 小时后',
       snoozeInDayFew: '{count} 天后',
+      renameWorkspace: '重命名工作区',
+      renameWorkspaceShort: '重命名',
+      workspaceNameField: '工作区名称',
+      workspaceNameConflict: '已存在名为“{name}”的工作区。',
+      deleteWorkspace: '删除工作区',
+      deleteWorkspaceDesc: '将把“{name}”从工作区列表中移除。文件夹与会话记录会保留，其会话将显示在“未分组”下。',
+      deleteWorkspacePending: '正在删除工作区…',
+      renameProjectAria: '重命名工作区“{name}”',
+      editProjectAria: '编辑工作区“{name}”的名称和文件夹',
+      deleteProjectAria: '删除工作区“{name}”',
+      settingsWorkspacesSection: '工作区',
+      settingsWorkspacesLabel: '工作区文件夹',
+      settingsWorkspacesDesc: '管理侧栏中显示的文件夹。删除工作区会保留本地文件与会话记录。',
+      workspaceThreadsOne: '{count} 个会话',
+      workspaceThreadsOther: '{count} 个会话',
+      workspaceFolderCount: '{count} 个文件夹',
     };
     const ja = {
       inbox: '受信トレイ',
@@ -544,10 +726,35 @@ window.__ModuleLoader__.load({
       filterWorkspaceSelected: 'プロジェクトでスレッドを絞り込み: {projects}',
       searchProjects: 'プロジェクトを検索...',
       addProject: 'プロジェクトを追加',
+      newProject: '新規プロジェクト',
+      existingProject: '既存のプロジェクト',
+      projectNameLabel: 'プロジェクト名（任意）',
+      projectNameDefault: '既定ではメインフォルダ名を使用',
+      projectFoldersLabel: 'フォルダ',
+      projectNameIncomplete: 'プロジェクトを作成しましたが、名前を保存できませんでした。後でプロジェクト一覧から名前を変更してください。',
+      projectDetailsIncomplete: 'プロジェクトを作成しました。名前と追加のフォルダが保存されたか、プロジェクト一覧で確認してください。',
+      addFolder: 'フォルダを追加',
+      mainFolder: 'メインフォルダ',
+      projectMakeMain: 'メインに設定',
+      createProject: 'プロジェクトを作成',
+      creatingProject: '作成中…',
+      invalidProjectFolder: 'プロジェクトを追加できません。アクセス可能なメインフォルダを選択してください。',
+      editProject: 'プロジェクトを編集',
+      projectFolderHint: 'フォルダは複数追加できます。最初のフォルダがメインになります。',
+      chooseExistingProject: 'プロジェクトを選択し、編集画面でフォルダを追加します。',
+      duplicateFolder: 'このフォルダは追加済みです。',
+      projectExists: 'このメインフォルダは既存のプロジェクトで使用中です。名前とフォルダは変更されていません。',
+      projectFoldersIncomplete: 'プロジェクトは作成されました。追加のフォルダが保存されたか編集画面で確認してください。',
+      projectFoldersDenied: '現在の権限ではフォルダが 1 つのプロジェクトのみ作成できます。',
       noProjects: '一致するプロジェクトはありません。',
       addProjectUnavailable: 'このモードではプロジェクトを追加できません。',
       empty: 'スレッドはまだありません',
       emptySearch: 'スレッドが見つかりません',
+      messageSearchPending: '本文を検索中…',
+      messageSearchUnavailable: '本文検索を利用できないため、ローカルの一致のみ表示しています。',
+      messageSearchIncomplete: '索引が未完成です。後でもう一度検索してください。',
+      messageSearchFailed: '本文検索に失敗しました。再試行してください。',
+      messageSearchMore: 'ほかにも結果があります。検索条件を絞ってください。',
       clearSearch: 'スレッドの検索をクリア',
       noProjectsYet: 'プロジェクトはまだありません',
       noThreadsYet: 'スレッドはまだありません',
@@ -610,6 +817,7 @@ window.__ModuleLoader__.load({
       errArchiveTitle: 'スレッドをアーカイブできませんでした',
       errRefreshTitle: 'スレッドを更新できません',
       errActionGeneric: '問題が発生しました。もう一度お試しください。',
+      errEditWorkspaceDenied: 'このワークスペースを編集する権限がありません。',
       errStaleContext: '完了前にこのスレッドが変更されました。もう一度お試しください。',
       errRefreshDesc: 'しばらくしてからもう一度お試しください。',
       errSessionMissing: 'そのスレッドはもう利用できません。',
@@ -668,6 +876,7 @@ window.__ModuleLoader__.load({
       wakeDays: '{count}日',
       actionBusy: '別の受信トレイ操作がすでに進行中です',
       settleBusy: 'スレッドの作業中は対応済みにできません',
+      archiveBusy: 'スレッドの作業中はアーカイブできません',
       settleNeedsYou: '入力待ちのあいだは対応済みにできません',
       settleNotReady: '対応済みにできる新しい結果がまだありません',
       snoozeNotReady: 'スヌーズするには、保留中の処理がない待機中の完了済みスレッドが必要です',
@@ -681,6 +890,9 @@ window.__ModuleLoader__.load({
       undoUnpinned: 'ピン留めを解除しました',
       undoSettledOne: '対応済み、',
       undoSettledMany: '対応済み {count} 件、',
+      undoArchived: 'アーカイブ済み',
+      undoArchivedOne: 'アーカイブ済み、',
+      undoArchivedMany: 'アーカイブ済み {count} 件、',
       undoSnoozedOne: 'スヌーズ中、',
       undoSnoozedMany: 'スヌーズ中 {count} 件、',
       undoUnpinnedOne: 'ピン留めを解除、',
@@ -694,6 +906,18 @@ window.__ModuleLoader__.load({
       snoozeBatch: 'スヌーズ ({count})',
       markUnreadBatch: '未読にする ({count})',
       archiveBatch: 'アーカイブ ({count})',
+      archiveSettledButton: '対応済みスレッドをアーカイブ',
+      archiveSettledButtonCount: '対応済みスレッドをアーカイブ ({count})',
+      archiveSettledTitle: '対応済みスレッドをアーカイブ',
+      archiveSettledHelp: '対応済みスレッドは既定ですべて選択されます。残したいスレッドの選択を外してください。',
+      archiveSettledHelpFiltered: '現在のプロジェクト絞り込み内の対応済みスレッドを表示しています。残したいスレッドの選択を外してください。',
+      archiveSettledSelectAll: 'すべて選択',
+      archiveSettledDeselectAll: '選択をすべて解除',
+      archiveSettledSelected: '{total} 件中 {selected} 件を選択',
+      archiveSettledEmpty: 'アーカイブ対象の対応済みスレッドはありません。',
+      archiveSettledConfirm: '一括アーカイブ ({count})',
+      archiveSettledConfirmZero: '一括アーカイブ',
+      archiveSettledSubmitting: 'アーカイブ中…',
       sweepSettle: '対応済みにする',
       sweepUnsettle: '対応済みを解除',
       sweepWake: '再開',
@@ -777,6 +1001,22 @@ window.__ModuleLoader__.load({
       snoozeInMinuteFew: '{count} 分後',
       snoozeInHourFew: '{count} 時間後',
       snoozeInDayFew: '{count} 日後',
+      renameWorkspace: 'ワークスペース名を変更',
+      renameWorkspaceShort: '名前を変更',
+      workspaceNameField: 'ワークスペース名',
+      workspaceNameConflict: '「{name}」という名前のワークスペースは既に存在します。',
+      deleteWorkspace: 'ワークスペースを削除',
+      deleteWorkspaceDesc: '「{name}」をワークスペース一覧から削除します。フォルダとセッションログは保持されます。このワークスペースのセッションは「未分類」に表示されます。',
+      deleteWorkspacePending: 'ワークスペースを削除中…',
+      renameProjectAria: 'ワークスペース「{name}」の名前を変更',
+      editProjectAria: 'ワークスペース「{name}」の名前とフォルダを編集',
+      deleteProjectAria: 'ワークスペース「{name}」を削除',
+      settingsWorkspacesSection: 'ワークスペース',
+      settingsWorkspacesLabel: 'ワークスペースフォルダ',
+      settingsWorkspacesDesc: 'サイドバーに表示するフォルダを管理します。ワークスペースを削除してもローカルファイルとセッションログは保持されます。',
+      workspaceThreadsOne: 'スレッド {count} 件',
+      workspaceThreadsOther: 'スレッド {count} 件',
+      workspaceFolderCount: 'フォルダ {count} 件',
     };
     const es = {
       inbox: 'Bandeja de entrada',
@@ -798,10 +1038,35 @@ window.__ModuleLoader__.load({
       filterWorkspaceSelected: 'Filtrar hilos por proyecto: {projects}',
       searchProjects: 'Buscar proyectos...',
       addProject: 'Añadir proyecto',
+      newProject: 'Nuevo proyecto',
+      existingProject: 'Proyecto existente',
+      projectNameLabel: 'Nombre del proyecto (opcional)',
+      projectNameDefault: 'Por defecto, el nombre de la carpeta principal',
+      projectFoldersLabel: 'Carpetas',
+      projectNameIncomplete: 'Proyecto creado sin guardar el nombre. Intenta cambiarlo más tarde desde la lista de proyectos.',
+      projectDetailsIncomplete: 'Proyecto creado. Comprueba en la lista si se guardaron el nombre y las carpetas adicionales.',
+      addFolder: 'Añadir carpeta',
+      mainFolder: 'Carpeta principal',
+      projectMakeMain: 'Establecer como principal',
+      createProject: 'Crear proyecto',
+      creatingProject: 'Creando…',
+      invalidProjectFolder: 'No se pudo añadir el proyecto. Elige una carpeta principal accesible.',
+      editProject: 'Editar proyecto',
+      projectFolderHint: 'Añade una o varias carpetas. La primera será la principal.',
+      chooseExistingProject: 'Elige un proyecto para añadir carpetas en el editor.',
+      duplicateFolder: 'Esta carpeta ya está en la lista.',
+      projectExists: 'Esta carpeta principal ya pertenece a un proyecto. No se han modificado su nombre ni sus carpetas.',
+      projectFoldersIncomplete: 'Proyecto creado. Comprueba en el editor si se han guardado las carpetas adicionales.',
+      projectFoldersDenied: 'Con tus permisos solo puedes crear proyectos con una carpeta.',
       noProjects: 'No hay proyectos que coincidan.',
       addProjectUnavailable: 'Añadir proyecto no está disponible en este modo.',
       empty: 'Aún no hay hilos',
       emptySearch: 'No se encontraron hilos',
+      messageSearchPending: 'Buscando mensajes…',
+      messageSearchUnavailable: 'Búsqueda de mensajes no disponible. Solo coincidencias locales.',
+      messageSearchIncomplete: 'Índice incompleto. Busca de nuevo más tarde.',
+      messageSearchFailed: 'Error al buscar mensajes. Vuelve a intentarlo.',
+      messageSearchMore: 'Hay más resultados. Acota la búsqueda.',
       clearSearch: 'Borrar búsqueda de hilos',
       noProjectsYet: 'Aún no hay proyectos',
       noThreadsYet: 'Aún no hay hilos',
@@ -864,6 +1129,7 @@ window.__ModuleLoader__.load({
       errArchiveTitle: 'No se pudo archivar el hilo',
       errRefreshTitle: 'No se pueden actualizar los hilos',
       errActionGeneric: 'Algo salió mal. Vuelve a intentarlo.',
+      errEditWorkspaceDenied: 'Ya no tienes permiso para editar este espacio de trabajo.',
       errStaleContext: 'Este hilo cambió antes de que se completara la acción. Vuelve a intentarlo.',
       errRefreshDesc: 'Vuelve a intentarlo en un momento.',
       errSessionMissing: 'Ese hilo ya no está disponible.',
@@ -922,6 +1188,7 @@ window.__ModuleLoader__.load({
       wakeDays: '{count} d',
       actionBusy: 'Ya hay una acción de bandeja de entrada en curso',
       settleBusy: 'No se puede resolver mientras el hilo está trabajando',
+      archiveBusy: 'No se puede archivar mientras el hilo está trabajando',
       settleNeedsYou: 'No se puede resolver mientras haya una respuesta pendiente',
       settleNotReady: 'Aún no hay nada nuevo por resolver',
       snoozeNotReady: 'Posponer requiere un hilo completo e inactivo sin tareas en cola',
@@ -935,6 +1202,9 @@ window.__ModuleLoader__.load({
       undoUnpinned: 'Desfijados',
       undoSettledOne: 'Resuelto,',
       undoSettledMany: 'Resueltos {count},',
+      undoArchived: 'Archivados',
+      undoArchivedOne: 'Archivado,',
+      undoArchivedMany: 'Archivados {count},',
       undoSnoozedOne: 'Pospuesto,',
       undoSnoozedMany: 'Pospuestos {count},',
       undoUnpinnedOne: 'Desfijado,',
@@ -948,6 +1218,18 @@ window.__ModuleLoader__.load({
       snoozeBatch: 'Posponer ({count})',
       markUnreadBatch: 'Marcar como no leídos ({count})',
       archiveBatch: 'Archivar ({count})',
+      archiveSettledButton: 'Archivar hilos resueltos',
+      archiveSettledButtonCount: 'Archivar hilos resueltos ({count})',
+      archiveSettledTitle: 'Archivar hilos resueltos',
+      archiveSettledHelp: 'Todos los hilos resueltos se seleccionan por defecto. Desmarca los que quieras conservar.',
+      archiveSettledHelpFiltered: 'Mostrando los hilos resueltos del filtro de proyecto actual. Desmarca los que quieras conservar.',
+      archiveSettledSelectAll: 'Seleccionar todo',
+      archiveSettledDeselectAll: 'Deseleccionar todo',
+      archiveSettledSelected: '{selected} de {total} seleccionados',
+      archiveSettledEmpty: 'No hay hilos resueltos para archivar.',
+      archiveSettledConfirm: 'Archivar ({count})',
+      archiveSettledConfirmZero: 'Archivar',
+      archiveSettledSubmitting: 'Archivando…',
       sweepSettle: 'Resolver',
       sweepUnsettle: 'Quitar de resueltos',
       sweepWake: 'Reactivar',
@@ -1031,6 +1313,22 @@ window.__ModuleLoader__.load({
       snoozeInMinuteFew: 'En {count} minutos',
       snoozeInHourFew: 'En {count} horas',
       snoozeInDayFew: 'En {count} días',
+      renameWorkspace: 'Cambiar nombre del espacio de trabajo',
+      renameWorkspaceShort: 'Cambiar nombre',
+      workspaceNameField: 'Nombre del espacio de trabajo',
+      workspaceNameConflict: 'Ya existe un espacio de trabajo denominado "{name}".',
+      deleteWorkspace: 'Eliminar espacio de trabajo',
+      deleteWorkspaceDesc: 'Esto elimina "{name}" de la lista de espacios de trabajo. Se conservarán los registros de carpetas y sesiones. Sus sesiones aparecerán en Desagrupadas.',
+      deleteWorkspacePending: 'Eliminando espacio de trabajo…',
+      renameProjectAria: 'Cambiar nombre del espacio de trabajo {name}',
+      editProjectAria: 'Editar el nombre y las carpetas del espacio de trabajo «{name}»',
+      deleteProjectAria: 'Eliminar espacio de trabajo {name}',
+      settingsWorkspacesSection: 'Espacios de trabajo',
+      settingsWorkspacesLabel: 'Carpetas de espacio de trabajo',
+      settingsWorkspacesDesc: 'Administra las carpetas que aparecen en la barra lateral. Eliminar un espacio de trabajo conserva los archivos locales y el historial de sesiones.',
+      workspaceThreadsOne: '{count} hilo',
+      workspaceThreadsOther: '{count} hilos',
+      workspaceFolderCount: '{count} carpetas',
     };
     const fr = {
       inbox: 'Boîte de réception',
@@ -1052,10 +1350,35 @@ window.__ModuleLoader__.load({
       filterWorkspaceSelected: 'Filtrer les fils par projet : {projects}',
       searchProjects: 'Rechercher des projets...',
       addProject: 'Ajouter un projet',
+      newProject: 'Nouveau projet',
+      existingProject: 'Projet existant',
+      projectNameLabel: 'Nom du projet (facultatif)',
+      projectNameDefault: 'Par défaut, le nom du dossier principal',
+      projectFoldersLabel: 'Dossiers',
+      projectNameIncomplete: 'Projet créé, mais le nom n’a pas été enregistré. Réessayez de le renommer dans la liste des projets.',
+      projectDetailsIncomplete: 'Projet créé. Vérifiez dans la liste des projets si le nom et les dossiers supplémentaires ont été enregistrés.',
+      addFolder: 'Ajouter un dossier',
+      mainFolder: 'Dossier principal',
+      projectMakeMain: 'Définir comme principal',
+      createProject: 'Créer le projet',
+      creatingProject: 'Création…',
+      invalidProjectFolder: 'Impossible d’ajouter le projet. Choisissez un dossier principal accessible.',
+      editProject: 'Modifier le projet',
+      projectFolderHint: 'Ajoutez un ou plusieurs dossiers. Le premier sera le dossier principal.',
+      chooseExistingProject: 'Sélectionnez un projet pour ajouter des dossiers dans l’éditeur.',
+      duplicateFolder: 'Ce dossier figure déjà dans la liste.',
+      projectExists: 'Ce dossier principal appartient à un projet existant. Son nom et ses dossiers n’ont pas été modifiés.',
+      projectFoldersIncomplete: 'Projet créé. Vérifiez dans l’éditeur si les dossiers supplémentaires ont été enregistrés.',
+      projectFoldersDenied: 'Vos droits actuels permettent de créer des projets avec un seul dossier.',
       noProjects: 'Aucun projet correspondant.',
       addProjectUnavailable: 'L’ajout de projet n’est pas disponible dans ce mode.',
       empty: 'Aucun fil pour l’instant',
       emptySearch: 'Aucun fil trouvé',
+      messageSearchPending: 'Recherche dans les messages…',
+      messageSearchUnavailable: 'Recherche de messages indisponible. Résultats locaux uniquement.',
+      messageSearchIncomplete: 'Index incomplet. Relancez la recherche plus tard.',
+      messageSearchFailed: 'Échec de la recherche dans les messages. Réessayez.',
+      messageSearchMore: 'Autres résultats disponibles. Affinez la recherche.',
       clearSearch: 'Effacer la recherche de fils',
       noProjectsYet: 'Pas encore de projet',
       noThreadsYet: 'Aucun fil pour l’instant',
@@ -1118,6 +1441,7 @@ window.__ModuleLoader__.load({
       errArchiveTitle: 'Échec de l’archivage du fil',
       errRefreshTitle: 'Impossible d’actualiser les fils',
       errActionGeneric: 'Une erreur s’est produite. Réessayez.',
+      errEditWorkspaceDenied: 'Vous n’avez plus l’autorisation de modifier cet espace de travail.',
       errStaleContext: 'Ce fil a changé avant la fin de l’action. Réessayez.',
       errRefreshDesc: 'Réessayez dans un instant.',
       errSessionMissing: 'Ce fil n’est plus disponible.',
@@ -1176,6 +1500,7 @@ window.__ModuleLoader__.load({
       wakeDays: '{count} j',
       actionBusy: 'Une action de boîte de réception est déjà en cours',
       settleBusy: 'Impossible de clore tant que le fil est en cours',
+      archiveBusy: 'Impossible d’archiver tant que le fil est en cours',
       settleNeedsYou: 'Impossible de clore lorsqu’une saisie est attendue',
       settleNotReady: 'Rien de nouveau à clore pour le moment',
       snoozeNotReady: 'Le report nécessite un fil complet et inactif sans tâche en attente',
@@ -1189,6 +1514,9 @@ window.__ModuleLoader__.load({
       undoUnpinned: 'Désépinglés',
       undoSettledOne: 'Clos,',
       undoSettledMany: '{count} clos,',
+      undoArchived: 'Archivés',
+      undoArchivedOne: 'Archivé,',
+      undoArchivedMany: '{count} archivés,',
       undoSnoozedOne: 'Reporté,',
       undoSnoozedMany: '{count} reportés,',
       undoUnpinnedOne: 'Désépinglé,',
@@ -1202,6 +1530,18 @@ window.__ModuleLoader__.load({
       snoozeBatch: 'Reporter ({count})',
       markUnreadBatch: 'Marquer comme non lu ({count})',
       archiveBatch: 'Archiver ({count})',
+      archiveSettledButton: 'Archiver les fils clos',
+      archiveSettledButtonCount: 'Archiver les fils clos ({count})',
+      archiveSettledTitle: 'Archiver les fils clos',
+      archiveSettledHelp: 'Tous les fils clos sont sélectionnés par défaut. Décochez ceux que vous souhaitez conserver.',
+      archiveSettledHelpFiltered: 'Affichage des fils clos du filtre de projet actuel. Décochez ceux que vous souhaitez conserver.',
+      archiveSettledSelectAll: 'Tout sélectionner',
+      archiveSettledDeselectAll: 'Tout désélectionner',
+      archiveSettledSelected: '{selected} sur {total} sélectionnés',
+      archiveSettledEmpty: 'Aucun fil clos à archiver.',
+      archiveSettledConfirm: 'Archiver ({count})',
+      archiveSettledConfirmZero: 'Archiver',
+      archiveSettledSubmitting: 'Archivage…',
       sweepSettle: 'Clore',
       sweepUnsettle: 'Rouvrir',
       sweepWake: 'Réveiller',
@@ -1285,6 +1625,22 @@ window.__ModuleLoader__.load({
       snoozeInMinuteFew: 'Dans {count} minutes',
       snoozeInHourFew: 'Dans {count} heures',
       snoozeInDayFew: 'Dans {count} jours',
+      renameWorkspace: "Renommer l'espace de travail",
+      renameWorkspaceShort: 'Renommer',
+      workspaceNameField: "Nom de l'espace de travail",
+      workspaceNameConflict: 'Un espace de travail nommé « {name} » existe déjà.',
+      deleteWorkspace: "Supprimer l'espace de travail",
+      deleteWorkspaceDesc: 'Cela supprime « {name} » de la liste des espaces de travail. Les journaux de dossiers et de sessions seront conservés. Ses sessions apparaîtront sous Non groupées.',
+      deleteWorkspacePending: "Suppression de l'espace de travail…",
+      renameProjectAria: "Renommer l'espace de travail {name}",
+      editProjectAria: 'Modifier le nom et les dossiers de l’espace de travail « {name} »',
+      deleteProjectAria: "Supprimer l'espace de travail {name}",
+      settingsWorkspacesSection: 'Espaces de travail',
+      settingsWorkspacesLabel: "Dossiers d'espace de travail",
+      settingsWorkspacesDesc: "Gérer les dossiers affichés dans la barre latérale. La suppression d'un espace de travail conserve les fichiers locaux et les journaux de session.",
+      workspaceThreadsOne: '{count} fil',
+      workspaceThreadsOther: '{count} fils',
+      workspaceFolderCount: '{count} dossiers',
     };
     const de = {
       inbox: 'Posteingang',
@@ -1306,10 +1662,35 @@ window.__ModuleLoader__.load({
       filterWorkspaceSelected: 'Threads nach Projekt filtern: {projects}',
       searchProjects: 'Projekte durchsuchen...',
       addProject: 'Projekt hinzufügen',
+      newProject: 'Neues Projekt',
+      existingProject: 'Bestehendes Projekt',
+      projectNameLabel: 'Projektname (optional)',
+      projectNameDefault: 'Standardmäßig der Name des Hauptordners',
+      projectFoldersLabel: 'Ordner',
+      projectNameIncomplete: 'Projekt erstellt, aber der Name wurde nicht gespeichert. Versuche später, es in der Projektliste umzubenennen.',
+      projectDetailsIncomplete: 'Projekt erstellt. Prüfe in der Projektliste, ob der Name und die zusätzlichen Ordner gespeichert wurden.',
+      addFolder: 'Ordner hinzufügen',
+      mainFolder: 'Hauptordner',
+      projectMakeMain: 'Als Hauptordner festlegen',
+      createProject: 'Projekt erstellen',
+      creatingProject: 'Wird erstellt…',
+      invalidProjectFolder: 'Projekt konnte nicht hinzugefügt werden. Wähle einen zugänglichen Hauptordner aus.',
+      editProject: 'Projekt bearbeiten',
+      projectFolderHint: 'Füge einen oder mehrere Ordner hinzu. Der erste ist der Hauptordner.',
+      chooseExistingProject: 'Wähle ein Projekt aus, um im Editor Ordner hinzuzufügen.',
+      duplicateFolder: 'Dieser Ordner ist bereits in der Liste.',
+      projectExists: 'Dieser Hauptordner gehört zu einem bestehenden Projekt. Name und Ordner blieben unverändert.',
+      projectFoldersIncomplete: 'Projekt erstellt. Prüfe im Editor, ob die zusätzlichen Ordner gespeichert wurden.',
+      projectFoldersDenied: 'Mit deinen Rechten kannst du nur Projekte mit einem Ordner erstellen.',
       noProjects: 'Keine passenden Projekte.',
       addProjectUnavailable: 'Projekt hinzufügen ist in diesem Modus nicht verfügbar.',
       empty: 'Noch keine Threads',
       emptySearch: 'Keine Threads gefunden',
+      messageSearchPending: 'Nachrichten werden durchsucht…',
+      messageSearchUnavailable: 'Nachrichtensuche nicht verfügbar. Nur lokale Treffer.',
+      messageSearchIncomplete: 'Index unvollständig. Später erneut suchen.',
+      messageSearchFailed: 'Nachrichtensuche fehlgeschlagen. Bitte erneut versuchen.',
+      messageSearchMore: 'Weitere Treffer vorhanden. Suche eingrenzen.',
       clearSearch: 'Thread-Suche leeren',
       noProjectsYet: 'Noch keine Projekte',
       noThreadsYet: 'Noch keine Threads',
@@ -1372,6 +1753,7 @@ window.__ModuleLoader__.load({
       errArchiveTitle: 'Thread konnte nicht archiviert werden',
       errRefreshTitle: 'Threads können nicht aktualisiert werden',
       errActionGeneric: 'Etwas ist schiefgelaufen. Versuche es erneut.',
+      errEditWorkspaceDenied: 'Du hast keine Berechtigung mehr, diesen Arbeitsbereich zu bearbeiten.',
       errStaleContext: 'Dieser Thread hat sich geändert, bevor die Aktion abgeschlossen wurde. Bitte erneut versuchen.',
       errRefreshDesc: 'Versuche es gleich noch einmal.',
       errSessionMissing: 'Dieser Thread ist nicht mehr verfügbar.',
@@ -1430,6 +1812,7 @@ window.__ModuleLoader__.load({
       wakeDays: '{count} T.',
       actionBusy: 'Eine Posteingang-Aktion läuft bereits',
       settleBusy: 'Erledigen ist nicht verfügbar, während der Thread arbeitet',
+      archiveBusy: 'Archivieren ist nicht verfügbar, während der Thread arbeitet',
       settleNeedsYou: 'Erledigen ist nicht verfügbar, solange eine Eingabe aussteht',
       settleNotReady: 'Noch nichts Neues zum Erledigen',
       snoozeNotReady: 'Zum Zurückstellen wird ein vollständiger, inaktiver Thread ohne Warteschlange benötigt',
@@ -1443,6 +1826,9 @@ window.__ModuleLoader__.load({
       undoUnpinned: 'Losgelöst',
       undoSettledOne: 'Erledigt,',
       undoSettledMany: '{count} erledigt,',
+      undoArchived: 'Archiviert',
+      undoArchivedOne: 'Archiviert,',
+      undoArchivedMany: '{count} archiviert,',
       undoSnoozedOne: 'Zurückgestellt,',
       undoSnoozedMany: '{count} zurückgestellt,',
       undoUnpinnedOne: 'Losgelöst,',
@@ -1456,6 +1842,18 @@ window.__ModuleLoader__.load({
       snoozeBatch: 'Zurückstellen ({count})',
       markUnreadBatch: 'Als ungelesen markieren ({count})',
       archiveBatch: 'Archivieren ({count})',
+      archiveSettledButton: 'Erledigte Threads archivieren',
+      archiveSettledButtonCount: 'Erledigte Threads archivieren ({count})',
+      archiveSettledTitle: 'Erledigte Threads archivieren',
+      archiveSettledHelp: 'Alle erledigten Threads sind standardmäßig ausgewählt. Entferne das Häkchen bei allen, die du behalten möchtest.',
+      archiveSettledHelpFiltered: 'Zeigt erledigte Threads im aktuellen Projektfilter. Entferne das Häkchen bei allen, die du behalten möchtest.',
+      archiveSettledSelectAll: 'Alle auswählen',
+      archiveSettledDeselectAll: 'Auswahl aufheben',
+      archiveSettledSelected: '{selected} von {total} ausgewählt',
+      archiveSettledEmpty: 'Keine erledigten Threads zum Archivieren.',
+      archiveSettledConfirm: 'Archivieren ({count})',
+      archiveSettledConfirmZero: 'Archivieren',
+      archiveSettledSubmitting: 'Wird archiviert…',
       sweepSettle: 'Erledigen',
       sweepUnsettle: 'Erledigt aufheben',
       sweepWake: 'Aufwecken',
@@ -1539,6 +1937,22 @@ window.__ModuleLoader__.load({
       snoozeInMinuteFew: 'In {count} Minuten',
       snoozeInHourFew: 'In {count} Stunden',
       snoozeInDayFew: 'In {count} Tagen',
+      renameWorkspace: 'Arbeitsbereich umbenennen',
+      renameWorkspaceShort: 'Umbenennen',
+      workspaceNameField: 'Name des Arbeitsbereichs',
+      workspaceNameConflict: 'Ein Arbeitsbereich mit dem Namen „{name}“ ist bereits vorhanden.',
+      deleteWorkspace: 'Arbeitsbereich löschen',
+      deleteWorkspaceDesc: 'Dadurch wird „{name}“ aus der Arbeitsbereichsliste entfernt. Die Ordner- und Sitzungsprotokolle werden aufbewahrt. Seine Sitzungen werden unter „Nicht gruppiert“ angezeigt.',
+      deleteWorkspacePending: 'Arbeitsbereich wird gelöscht…',
+      renameProjectAria: 'Arbeitsbereich {name} umbenennen',
+      editProjectAria: 'Name und Ordner des Arbeitsbereichs „{name}“ bearbeiten',
+      deleteProjectAria: 'Arbeitsbereich {name} löschen',
+      settingsWorkspacesSection: 'Arbeitsbereiche',
+      settingsWorkspacesLabel: 'Arbeitsbereich-Ordner',
+      settingsWorkspacesDesc: 'Verwalte die in der Seitenleiste angezeigten Ordner. Beim Löschen bleiben lokale Dateien und Sitzungsprotokolle erhalten.',
+      workspaceThreadsOne: '{count} Thread',
+      workspaceThreadsOther: '{count} Threads',
+      workspaceFolderCount: '{count} Ordner',
     };
     const ru = {
       inbox: 'Входящие',
@@ -1560,10 +1974,35 @@ window.__ModuleLoader__.load({
       filterWorkspaceSelected: 'Фильтр тредов по проекту: {projects}',
       searchProjects: 'Поиск проектов...',
       addProject: 'Добавить проект',
+      newProject: 'Новый проект',
+      existingProject: 'Существующий проект',
+      projectNameLabel: 'Название проекта (необязательно)',
+      projectNameDefault: 'По умолчанию — имя основной папки',
+      projectFoldersLabel: 'Папки',
+      projectNameIncomplete: 'Проект создан, но название не сохранено. Попробуйте изменить его позже в списке проектов.',
+      projectDetailsIncomplete: 'Проект создан. Проверьте в списке проектов, сохранились ли название и дополнительные папки.',
+      addFolder: 'Добавить папку',
+      mainFolder: 'Основная папка',
+      projectMakeMain: 'Сделать основной',
+      createProject: 'Создать проект',
+      creatingProject: 'Создание…',
+      invalidProjectFolder: 'Не удалось добавить проект. Выберите доступную основную папку.',
+      editProject: 'Изменить проект',
+      projectFolderHint: 'Добавьте одну или несколько папок. Первая станет основной.',
+      chooseExistingProject: 'Выберите проект, чтобы добавить папки в редакторе.',
+      duplicateFolder: 'Эта папка уже в списке.',
+      projectExists: 'Эта основная папка уже принадлежит проекту. Его название и папки не изменены.',
+      projectFoldersIncomplete: 'Проект создан. Проверьте в редакторе, сохранились ли дополнительные папки.',
+      projectFoldersDenied: 'У вас есть права только на создание проектов с одной папкой.',
       noProjects: 'Нет подходящих проектов.',
       addProjectUnavailable: 'Добавление проекта недоступно в этом режиме.',
       empty: 'Тредов пока нет',
       emptySearch: 'Треды не найдены',
+      messageSearchPending: 'Поиск по сообщениям…',
+      messageSearchUnavailable: 'Поиск по сообщениям недоступен. Показаны только локальные совпадения.',
+      messageSearchIncomplete: 'Индекс неполный. Повторите поиск позже.',
+      messageSearchFailed: 'Ошибка поиска по сообщениям. Повторите попытку.',
+      messageSearchMore: 'Есть другие результаты. Уточните запрос.',
       clearSearch: 'Очистить поиск тредов',
       noProjectsYet: 'Проектов пока нет',
       noThreadsYet: 'Тредов пока нет',
@@ -1626,6 +2065,7 @@ window.__ModuleLoader__.load({
       errArchiveTitle: 'Не удалось архивировать тред',
       errRefreshTitle: 'Не удалось обновить треды',
       errActionGeneric: 'Что-то пошло не так. Повторите попытку.',
+      errEditWorkspaceDenied: 'У вас больше нет прав на редактирование этой рабочей области.',
       errStaleContext: 'Тред изменился до завершения действия. Повторите попытку.',
       errRefreshDesc: 'Повторите через мгновение.',
       errSessionMissing: 'Этот тред больше недоступен.',
@@ -1684,6 +2124,7 @@ window.__ModuleLoader__.load({
       wakeDays: '{count} д',
       actionBusy: 'Действие во входящих уже выполняется',
       settleBusy: 'Нельзя отметить разобранным, пока тред работает',
+      archiveBusy: 'Нельзя архивировать, пока тред работает',
       settleNeedsYou: 'Нельзя отметить разобранным, пока ожидается ввод',
       settleNotReady: 'Пока нет новых результатов для разбора',
       snoozeNotReady: 'Для откладывания нужен завершённый простаивающий тред без очереди задач',
@@ -1697,6 +2138,9 @@ window.__ModuleLoader__.load({
       undoUnpinned: 'Откреплено',
       undoSettledOne: 'Разобран,',
       undoSettledMany: 'Разобрано: {count},',
+      undoArchived: 'В архиве',
+      undoArchivedOne: 'В архиве,',
+      undoArchivedMany: 'В архиве: {count},',
       undoSnoozedOne: 'Отложен,',
       undoSnoozedMany: 'Отложено: {count},',
       undoUnpinnedOne: 'Откреплён,',
@@ -1710,6 +2154,18 @@ window.__ModuleLoader__.load({
       snoozeBatch: 'Отложить ({count})',
       markUnreadBatch: 'Отметить непрочитанными ({count})',
       archiveBatch: 'Архивировать ({count})',
+      archiveSettledButton: 'Архивировать разобранные треды',
+      archiveSettledButtonCount: 'Архивировать разобранные треды ({count})',
+      archiveSettledTitle: 'Архивировать разобранные треды',
+      archiveSettledHelp: 'По умолчанию выбраны все разобранные треды. Снимите отметку с тех, которые хотите оставить.',
+      archiveSettledHelpFiltered: 'Показаны разобранные треды в текущем фильтре проектов. Снимите отметку с тех, которые хотите оставить.',
+      archiveSettledSelectAll: 'Выбрать все',
+      archiveSettledDeselectAll: 'Снять выделение',
+      archiveSettledSelected: 'Выбрано {selected} из {total}',
+      archiveSettledEmpty: 'Нет разобранных тредов для архивации.',
+      archiveSettledConfirm: 'Архивировать ({count})',
+      archiveSettledConfirmZero: 'Архивировать',
+      archiveSettledSubmitting: 'Архивация…',
       sweepSettle: 'Разобрать',
       sweepUnsettle: 'Вернуть из разобранных',
       sweepWake: 'Разбудить',
@@ -1793,6 +2249,22 @@ window.__ModuleLoader__.load({
       snoozeInMinuteFew: 'Через {count} минуты',
       snoozeInHourFew: 'Через {count} часа',
       snoozeInDayFew: 'Через {count} дня',
+      renameWorkspace: 'Переименовать рабочую область',
+      renameWorkspaceShort: 'Переименовать',
+      workspaceNameField: 'Имя рабочей области',
+      workspaceNameConflict: 'Рабочая область с именем «{name}» уже существует.',
+      deleteWorkspace: 'Удалить рабочую область',
+      deleteWorkspaceDesc: 'Это удалит «{name}» из списка рабочей области. Журналы папок и сеансов будут сохранены. Его сеансы появятся в разделе «Разгруппировано».',
+      deleteWorkspacePending: 'Удаление рабочей области…',
+      renameProjectAria: 'Переименовать рабочую область {name}',
+      editProjectAria: 'Изменить название и папки рабочей области «{name}»',
+      deleteProjectAria: 'Удалить рабочую область {name}',
+      settingsWorkspacesSection: 'Рабочие области',
+      settingsWorkspacesLabel: 'Папки рабочих областей',
+      settingsWorkspacesDesc: 'Управление папками в боковой панели. Удаление рабочей области сохраняет локальные файлы и журналы сеансов.',
+      workspaceThreadsOne: '{count} тред',
+      workspaceThreadsOther: '{count} тредов',
+      workspaceFolderCount: 'Папок: {count}',
     };
     const pt = {
       inbox: 'Caixa de entrada',
@@ -1814,10 +2286,35 @@ window.__ModuleLoader__.load({
       filterWorkspaceSelected: 'Filtrar threads por projeto: {projects}',
       searchProjects: 'Pesquisar projetos...',
       addProject: 'Adicionar projeto',
+      newProject: 'Novo projeto',
+      existingProject: 'Projeto existente',
+      projectNameLabel: 'Nome do projeto (opcional)',
+      projectNameDefault: 'Por padrão, o nome da pasta principal',
+      projectFoldersLabel: 'Pastas',
+      projectNameIncomplete: 'Projeto criado, mas o nome não foi salvo. Tente alterá-lo depois na lista de projetos.',
+      projectDetailsIncomplete: 'Projeto criado. Confira na lista de projetos se o nome e as pastas adicionais foram salvos.',
+      addFolder: 'Adicionar pasta',
+      mainFolder: 'Pasta principal',
+      projectMakeMain: 'Definir como principal',
+      createProject: 'Criar projeto',
+      creatingProject: 'Criando…',
+      invalidProjectFolder: 'Não foi possível adicionar o projeto. Selecione uma pasta principal acessível.',
+      editProject: 'Editar projeto',
+      projectFolderHint: 'Adicione uma ou mais pastas. A primeira será a principal.',
+      chooseExistingProject: 'Escolha um projeto para adicionar pastas no editor.',
+      duplicateFolder: 'Esta pasta já está na lista.',
+      projectExists: 'Esta pasta principal já pertence a um projeto. O nome e as pastas não foram alterados.',
+      projectFoldersIncomplete: 'Projeto criado. Verifique no editor se as pastas adicionais foram salvas.',
+      projectFoldersDenied: 'Suas permissões só permitem criar projetos com uma pasta.',
       noProjects: 'Nenhum projeto correspondente.',
       addProjectUnavailable: 'Adicionar projeto não está disponível neste modo.',
       empty: 'Nenhuma thread ainda',
       emptySearch: 'Nenhuma thread encontrada',
+      messageSearchPending: 'A pesquisar mensagens…',
+      messageSearchUnavailable: 'Pesquisa de mensagens indisponível. Apenas resultados locais.',
+      messageSearchIncomplete: 'Índice incompleto. Volte a pesquisar mais tarde.',
+      messageSearchFailed: 'Falha ao pesquisar mensagens. Tente novamente.',
+      messageSearchMore: 'Há mais resultados. Refine a pesquisa.',
       clearSearch: 'Limpar pesquisa de threads',
       noProjectsYet: 'Nenhum projeto ainda',
       noThreadsYet: 'Nenhuma thread ainda',
@@ -1880,6 +2377,7 @@ window.__ModuleLoader__.load({
       errArchiveTitle: 'Falha ao arquivar a thread',
       errRefreshTitle: 'Não foi possível atualizar as threads',
       errActionGeneric: 'Algo deu errado. Tente novamente.',
+      errEditWorkspaceDenied: 'Você não tem mais permissão para editar este espaço de trabalho.',
       errStaleContext: 'Esta thread mudou antes de a ação ser concluída. Tente novamente.',
       errRefreshDesc: 'Tente novamente em instantes.',
       errSessionMissing: 'Essa thread não está mais disponível.',
@@ -1938,6 +2436,7 @@ window.__ModuleLoader__.load({
       wakeDays: '{count}d',
       actionBusy: 'Uma ação da caixa de entrada já está em andamento',
       settleBusy: 'Não é possível concluir enquanto a thread está trabalhando',
+      archiveBusy: 'Não é possível arquivar enquanto a thread está trabalhando',
       settleNeedsYou: 'Não é possível concluir enquanto uma entrada estiver pendente',
       settleNotReady: 'Ainda não há novidades para concluir',
       snoozeNotReady: 'Adiar exige uma thread completa e ociosa sem trabalho na fila',
@@ -1951,6 +2450,9 @@ window.__ModuleLoader__.load({
       undoUnpinned: 'Desafixadas',
       undoSettledOne: 'Concluída,',
       undoSettledMany: '{count} concluídas,',
+      undoArchived: 'Arquivadas',
+      undoArchivedOne: 'Arquivada,',
+      undoArchivedMany: '{count} arquivadas,',
       undoSnoozedOne: 'Adiada,',
       undoSnoozedMany: '{count} adiadas,',
       undoUnpinnedOne: 'Desafixada,',
@@ -1964,6 +2466,18 @@ window.__ModuleLoader__.load({
       snoozeBatch: 'Adiar ({count})',
       markUnreadBatch: 'Marcar como não lida ({count})',
       archiveBatch: 'Arquivar ({count})',
+      archiveSettledButton: 'Arquivar threads concluídas',
+      archiveSettledButtonCount: 'Arquivar threads concluídas ({count})',
+      archiveSettledTitle: 'Arquivar threads concluídas',
+      archiveSettledHelp: 'Todas as threads concluídas vêm selecionadas por padrão. Desmarque as que deseja manter.',
+      archiveSettledHelpFiltered: 'Exibindo threads concluídas do filtro de projeto atual. Desmarque as que deseja manter.',
+      archiveSettledSelectAll: 'Selecionar tudo',
+      archiveSettledDeselectAll: 'Desmarcar tudo',
+      archiveSettledSelected: '{selected} de {total} selecionadas',
+      archiveSettledEmpty: 'Nenhuma thread concluída para arquivar.',
+      archiveSettledConfirm: 'Arquivar ({count})',
+      archiveSettledConfirmZero: 'Arquivar',
+      archiveSettledSubmitting: 'Arquivando…',
       sweepSettle: 'Concluir',
       sweepUnsettle: 'Reabrir',
       sweepWake: 'Despertar',
@@ -2047,8 +2561,26 @@ window.__ModuleLoader__.load({
       snoozeInMinuteFew: 'Em {count} minutos',
       snoozeInHourFew: 'Em {count} horas',
       snoozeInDayFew: 'Em {count} dias',
+      renameWorkspace: 'Renomear espaço de trabalho',
+      renameWorkspaceShort: 'Renomear',
+      workspaceNameField: 'Nome do espaço de trabalho',
+      workspaceNameConflict: 'Já existe um espaço de trabalho chamado “{name}”.',
+      deleteWorkspace: 'Excluir espaço de trabalho',
+      deleteWorkspaceDesc: 'Isso remove “{name}” da lista de espaços de trabalho. A pasta e os logs de sessão serão mantidos. Suas sessões aparecerão em Desagrupado.',
+      deleteWorkspacePending: 'Excluindo espaço de trabalho…',
+      renameProjectAria: 'Renomear espaço de trabalho {name}',
+      editProjectAria: 'Editar nome e pastas do espaço de trabalho “{name}”',
+      deleteProjectAria: 'Excluir espaço de trabalho {name}',
+      settingsWorkspacesSection: 'Espaços de trabalho',
+      settingsWorkspacesLabel: 'Pastas de espaço de trabalho',
+      settingsWorkspacesDesc: 'Gerencie as pastas exibidas na barra lateral. Excluir um espaço de trabalho mantém os arquivos locais e o histórico de sessões.',
+      workspaceThreadsOne: '{count} thread',
+      workspaceThreadsOther: '{count} threads',
+      workspaceFolderCount: '{count} pastas',
     };
     const LOCALES = Object.freeze({ en, zh, ja, es, fr, de, ru, pt });
+    /* Match DSH SidebarRoot CSS-module classes across any build hash (e.g. .kB3qhq_*, .wtg9ga_*, .hHd-Xa_*). */
+    const hostCls = (name) => `:is([class$="_${name}"],[class*="_${name} "])`;
 
     const styles = `
       .t3i-root { --t3i-accent:#1b4ed8; --t3i-row-hover:var(--dsw-alias-interactive-bg-hover, rgb(38 49 72 / .06)); --t3i-row-active:color-mix(in srgb, var(--dsw-alias-bg-layer-1, #fff) 86%, transparent); --t3i-row-selected:color-mix(in srgb, var(--dsw-alias-bg-layer-1, #fff) 72%, transparent); --t3i-row-active-shadow:inset 0 0 0 1px color-mix(in srgb, var(--dsw-alias-label-primary, #0f1115) 7%, transparent), 0 1px 2px color-mix(in srgb, var(--dsw-alias-label-primary, #0f1115) 5%, transparent); --t3i-row-selected-shadow:inset 0 0 0 1px color-mix(in srgb, var(--dsw-alias-label-primary, #0f1115) 7%, transparent); --t3i-control-hover:var(--dsw-alias-interactive-bg-hover, rgb(38 49 72 / .06)); --t3i-control-active:var(--dsw-alias-interactive-bg-active, rgb(38 49 72 / .10)); --t3i-search-focus:color-mix(in srgb, var(--dsw-alias-bg-layer-1, #fff) 86%, transparent); --t3i-dragging-bg:color-mix(in srgb, var(--dsw-alias-bg-layer-1, #fff) 96%, transparent); --t3i-dragging-shadow:0 10px 24px rgb(0 0 0 / .24); --t3i-scope-cutout:color-mix(in srgb, var(--dsw-specific-sidebar-fill, #f9fafb) 90%, var(--dsw-alias-label-primary, #0f1115) 10%); --t3i-secondary-label:var(--dsw-alias-label-secondary); --t3i-recede-title:color-mix(in srgb, var(--dsw-alias-label-primary) 76%, transparent); --t3i-settled-title:var(--t3i-secondary-label); box-sizing:border-box; display:flex; flex:1; min-width:0; min-height:0; flex-direction:column; overflow-x:clip; color:var(--dsw-alias-label-primary); font:inherit; user-select:none; -webkit-user-select:none; }
@@ -2126,6 +2658,17 @@ window.__ModuleLoader__.load({
       .t3i-settings-option-fields[hidden] { display:none; }
       .t3i-settings-option-fields .t3i-settings-row { margin:0; gap:8px; }
       .t3i-settings-actions { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin-top:8px; padding-top:10px; border-top:.5px solid var(--dsw-alias-border-l2); }
+      .t3i-settings-projects { padding:4px 14px; }
+      .t3i-settings-project-item { display:flex; align-items:center; gap:10px; padding:10px 0; border-bottom:.5px solid var(--dsw-alias-border-l2); }
+      .t3i-settings-project-item:last-child { border-bottom:0; }
+      .t3i-settings-project-main { display:flex; flex-direction:column; gap:2px; flex:1; min-width:0; }
+      .t3i-settings-project-head { display:flex; align-items:center; gap:8px; min-width:0; }
+      .t3i-settings-project-name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:13.5px; font-weight:500; line-height:20px; color:var(--dsw-alias-label-primary); }
+      .t3i-settings-project-count { flex:none; font-size:11.5px; line-height:16px; color:var(--dsw-alias-label-secondary); font-variant-numeric:tabular-nums; }
+      .t3i-settings-project-path { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12px; line-height:16px; color:var(--dsw-alias-label-secondary); }
+      .t3i-settings-project-actions { display:inline-flex; flex:none; align-items:center; gap:6px; }
+      .t3i-settings-project-actions .t3i-setting-subcontrol.t3i-setting-danger { margin-left:0; }
+      .t3i-settings-projects-empty { padding:14px 2px; font-size:12.5px; color:var(--dsw-alias-label-secondary); text-align:center; }
       .t3i-head { position:relative; padding:8px; -webkit-app-region:no-drag; app-region:no-drag; overflow:visible; }
       .t3i-head input, .t3i-head button, .t3i-head select, .t3i-head .t3i-search-wrap { -webkit-app-region:no-drag; app-region:no-drag; }
       .t3i-title-row { display:flex; align-items:center; gap:4px; min-height:32px; }
@@ -2161,9 +2704,26 @@ window.__ModuleLoader__.load({
       .t3i-project-query:focus-within { border-bottom-color:var(--t3i-accent, #1b4ed8); color:var(--dsw-alias-label-primary); }
       .t3i-project-query-input { flex:1; min-width:0; height:22px; padding:0; border:0; outline:0; color:var(--dsw-alias-label-primary); background:transparent; font:inherit; font-size:13px; }
       .t3i-project-options { flex:1; min-height:0; overflow:auto; padding:2px 4px 0; scrollbar-width:thin; }
+      .t3i-project-row { position:relative; display:flex; align-items:center; width:100%; min-height:28px; border-radius:6px; }
+      .t3i-project-row[data-highlighted="true"], .t3i-project-row:hover, .t3i-project-row:focus-within { background:color-mix(in srgb, var(--dsw-alias-label-primary) 9%, transparent); }
       .t3i-project-option { display:flex; align-items:center; gap:8px; width:100%; min-height:28px; padding:4px 8px; border:0; border-radius:6px; color:var(--dsw-alias-label-primary); background:transparent; font:inherit; font-size:13px; text-align:left; cursor:pointer; }
+      .t3i-project-row > .t3i-project-option { flex:1; min-width:0; }
+      .t3i-project-row > .t3i-project-option[data-highlighted="true"], .t3i-project-row > .t3i-project-option:hover, .t3i-project-row > .t3i-project-option:focus-visible { background:transparent; }
       .t3i-project-option-label { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+      .t3i-project-path-suffix, .t3i-project-folder-count { color:var(--dsw-alias-label-secondary); font-size:11.5px; }
+      .t3i-project-match-path { display:block; overflow:hidden; text-overflow:ellipsis; direction:rtl; text-align:left; }
+      .t3i-project-folder-count { max-width:50%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-variant-numeric:tabular-nums; }
       .t3i-project-option[data-highlighted="true"], .t3i-project-option:hover, .t3i-project-option:focus-visible { background:color-mix(in srgb, var(--dsw-alias-label-primary) 9%, transparent); outline:none; }
+      .t3i-project-row-actions { display:inline-flex; flex:none; align-items:center; gap:2px; padding-right:4px; opacity:0; max-width:0; overflow:hidden; pointer-events:none; transition:opacity 120ms ease; }
+      .t3i-project-row:hover .t3i-project-row-actions, .t3i-project-row:focus-within .t3i-project-row-actions { opacity:1; max-width:56px; pointer-events:auto; }
+      .t3i-project-row-action { display:inline-flex; flex:none; align-items:center; justify-content:center; width:22px; height:22px; padding:0; border:0; border-radius:5px; background:transparent; color:var(--dsw-alias-label-secondary); cursor:pointer; }
+      .t3i-project-row-action:hover { background:color-mix(in srgb, var(--dsw-alias-label-primary) 10%, transparent); color:var(--dsw-alias-label-primary); }
+      .t3i-project-row-action:focus-visible { outline:2px solid var(--t3i-accent, #1b4ed8); outline-offset:-2px; }
+      .t3i-project-row-action-danger:hover { color:var(--dsw-alias-state-error-primary, #c10007); background:color-mix(in srgb, var(--dsw-alias-state-error-primary, #c10007) 12%, transparent); }
+      body[data-ds-dark-theme] .t3i-project-row-action-danger:hover { color:#f87171; background:color-mix(in srgb, #f87171 16%, transparent); }
+      .t3i-filter-footer { flex:none; margin-top:4px; padding:4px 4px 0; border-top:1px solid color-mix(in srgb, var(--dsw-alias-border-l1) 70%, transparent); }
+      .t3i-filter-add-btn { display:flex; align-items:center; gap:8px; width:100%; min-height:28px; padding:4px 8px; border:0; border-radius:6px; background:transparent; color:var(--dsw-alias-label-secondary); font:inherit; font-size:13px; text-align:left; cursor:pointer; }
+      .t3i-filter-add-btn:hover, .t3i-filter-add-btn:focus-visible { color:var(--dsw-alias-label-primary); background:color-mix(in srgb, var(--dsw-alias-label-primary) 9%, transparent); outline:none; }
       .t3i-project-icon-wrap { position:relative; display:inline-flex; flex:none; align-items:center; justify-content:center; width:16px; height:16px; }
       .t3i-project-badge { position:absolute; right:-4px; bottom:-4px; display:grid; place-items:center; width:12px; height:12px; border-radius:999px; background:var(--t3i-accent, #1b4ed8); color:#fff; box-shadow:0 0 0 2px var(--dsw-alias-bg-layer-1); pointer-events:none; }
       .t3i-project-check { flex:none; width:14px; height:14px; color:var(--t3i-accent, #1b4ed8); }
@@ -2219,6 +2779,7 @@ window.__ModuleLoader__.load({
       .t3i-drop-placeholder[data-target="true"] .t3i-drop-placeholder-box { border-color:color-mix(in srgb, var(--t3i-accent, #1b4ed8) 40%, transparent); background:color-mix(in srgb, var(--t3i-accent, #1b4ed8) 5%, transparent); color:var(--t3i-accent, #1b4ed8); }
       .t3i-inline-drop-verb { margin-left:auto; display:inline-flex; flex:none; align-items:center; gap:4px; height:20px; padding:0 6px; border:1px solid color-mix(in srgb, var(--t3i-accent, #1b4ed8) 40%, transparent); border-radius:4px; background:color-mix(in srgb, var(--t3i-accent, #1b4ed8) 10%, transparent); color:var(--t3i-accent, #1b4ed8); font-size:11px; font-weight:500; white-space:nowrap; pointer-events:none; }
       .t3i-item[data-drag-enabled="true"] { cursor:grab; }
+      .t3i-drag-preview { position:fixed; top:0; left:-9999px; pointer-events:none; border-radius:6px; overflow:hidden; background:var(--t3i-sidebar-background, var(--dsw-specific-sidebar-fill, #f9fafb)); box-shadow:0 4px 14px color-mix(in srgb, var(--dsw-alias-label-primary) 16%, transparent); }
       /* T3 Nightly: li.py-0.5 (=2px) wraps card; card ~60px → pitch 64; metaLine card 78 → li 82. */
       .t3i-item[data-variant="card"] { margin:0; padding:2px 0; border-radius:0; background:transparent; box-shadow:none; }
       /* Row surface hierarchy adapts to host vibrancy gray, T3 #fafafa, and dark mode via --t3i-row-* tokens. */
@@ -2357,8 +2918,11 @@ window.__ModuleLoader__.load({
       .t3i-midtrunc-head[data-overflow] + .t3i-midtrunc-tail::before { content:'…'; }
       .t3i-item[data-variant="card"][data-has-meta="true"] .t3i-row { height:4.875rem; }
       .t3i-row-main { display:flex; flex:1; align-items:center; gap:6px; min-width:0; }
-      /* T3 card title: text-sm + font-medium unless receding */
+      /* T3 card title: text-sm + font-medium unless receding; use 600 on unread for crisp CJK contrast */
       .t3i-row-title { display:block; flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:14px; font-weight:500; line-height:20px; color:var(--dsw-alias-label-primary); }
+      .t3i-item[data-unread="true"] .t3i-row-title { font-weight:600; color:var(--dsw-alias-label-primary); }
+      .t3i-unread-dot { display:inline-block; flex:none; width:6px; height:6px; border-radius:999px; background:#007a55; }
+      body[data-ds-dark-theme] .t3i-unread-dot { background:#34d399; }
       .t3i-rename-input { flex:1; min-width:0; height:22px; padding:0 4px; border:1px solid var(--dsw-alias-border-l1); border-radius:4px; background:var(--dsw-alias-bg-layer-1); color:var(--dsw-alias-label-primary); font:inherit; font-size:14px; font-weight:500; line-height:20px; outline:none; }
       .t3i-rename-input:focus { border-color:var(--t3i-accent, #1b4ed8); }
       .t3i-row-state { flex:none; max-width:96px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--dsw-alias-state-warn-primary); font-size:10.5px; }
@@ -2393,7 +2957,7 @@ window.__ModuleLoader__.load({
       .t3i-item[data-variant="compact"] .t3i-row { flex-direction:row; align-items:center; gap:10px; height:36px; min-height:36px; padding:0 10px; border-radius:6px; }
       .t3i-item[data-variant="compact"] .t3i-row-title { font-size:14px; font-weight:400; line-height:20px; color:var(--t3i-secondary-label); }
       .t3i-item[data-variant="compact"][data-section="settled"]:not([data-unread="true"]):not([data-selected="true"]):not([data-sweep]):not(:hover):not(:focus-within) .t3i-row:not([aria-current="page"]) .t3i-row-title { color:var(--t3i-settled-title); }
-      .t3i-item[data-variant="compact"][data-section="settled"][data-unread="true"] .t3i-row-title { font-weight:500; color:var(--dsw-alias-label-primary); }
+      .t3i-item[data-variant="compact"][data-section="settled"][data-unread="true"] .t3i-row-title { font-weight:600; color:var(--dsw-alias-label-primary); }
       .t3i-item[data-variant="compact"][data-section="snoozed"]:not([data-recede="true"]) .t3i-row-title { font-weight:500; color:var(--dsw-alias-label-primary); }
       .t3i-item[data-variant="compact"][data-section="snoozed"][data-recede="true"]:not([data-selected="true"]):not([data-sweep]):not(:hover):not(:focus-within) .t3i-row:not([aria-current="page"]) .t3i-row-title { font-weight:400; color:var(--t3i-secondary-label); }
       .t3i-item[data-variant="compact"]:hover .t3i-row-title, .t3i-item[data-variant="compact"]:focus-within .t3i-row-title, .t3i-item[data-variant="compact"] .t3i-row[aria-current="page"] .t3i-row-title { color:var(--dsw-alias-label-primary); }
@@ -2496,9 +3060,110 @@ window.__ModuleLoader__.load({
       .t3i-modal-edit-options { display:inline-flex; align-items:center; gap:6px; height:32px; margin-right:auto; padding:0 8px; border:0; border-radius:8px; background:transparent; color:var(--dsw-alias-label-secondary); font:inherit; font-size:12.5px; cursor:pointer; }
       .t3i-modal-edit-options:hover { background:var(--dsw-alias-bg-layer-2); color:var(--dsw-alias-label-primary); }
       .t3i-modal-btn { display:inline-flex; align-items:center; justify-content:center; height:32px; padding:0 12px; border:1px solid var(--dsw-alias-border-l1); border-radius:8px; background:var(--dsw-alias-bg-layer-1); color:var(--dsw-alias-label-primary); font:inherit; font-size:13px; font-weight:500; cursor:pointer; }
-      .t3i-modal-btn:hover { background:var(--dsw-alias-bg-layer-2); }
+      .t3i-modal-btn:hover:not(:disabled) { background:var(--dsw-alias-bg-layer-2); }
       .t3i-modal-btn[data-primary="true"] { border-color:var(--t3i-accent, #1b4ed8); background:var(--t3i-accent, #1b4ed8); color:#fff; }
-      .t3i-modal-btn[data-primary="true"]:hover { opacity:.92; }
+      .t3i-modal-btn[data-primary="true"]:hover:not(:disabled) { opacity:.92; }
+      .t3i-modal-btn[data-danger="true"] { border-color:color-mix(in srgb, var(--dsw-alias-state-error-primary, #c10007) 40%, transparent); color:var(--dsw-alias-state-error-primary, #c10007); background:transparent; }
+      .t3i-modal-btn[data-danger="true"]:hover:not(:disabled) { background:color-mix(in srgb, var(--dsw-alias-state-error-primary, #c10007) 10%, transparent); }
+      body[data-ds-dark-theme] .t3i-modal-btn[data-danger="true"] { color:#f87171; border-color:color-mix(in srgb, #f87171 40%, transparent); }
+      body[data-ds-dark-theme] .t3i-modal-btn[data-danger="true"]:hover:not(:disabled) { background:color-mix(in srgb, #f87171 14%, transparent); }
+      .t3i-modal-btn:disabled { opacity:.45; cursor:not-allowed; }
+      .t3i-project-modal .t3i-modal-footer { justify-content:flex-end; }
+      /* Match the DSH project editor without styling the other inbox dialogs. */
+      .t3i-project-add-backdrop { box-sizing:border-box; padding:24px; background:var(--dsw-alias-bg-mask-1); }
+      .t3i-project-add-backdrop .t3i-modal.t3i-project-add-modal {
+        box-sizing:border-box; width:min(480px,100%); max-height:100%; overflow:hidden; border:0; border-radius:28px;
+        background:var(--dsw-alias-bg-layer-2); color:var(--dsw-alias-label-primary); -webkit-backdrop-filter:none; backdrop-filter:none;
+        box-shadow:0 14px 44px var(--dsw-alias-bg-mask-2),0 4px 12px var(--dsw-alias-bg-mask-2); animation-name:t3i-fade-in;
+      }
+      .t3i-project-add-modal .t3i-modal-header { flex:none; flex-direction:row; align-items:center; justify-content:space-between; gap:8px; padding:22px 24px 12px; }
+      .t3i-project-add-modal .t3i-modal-title { padding:0; font-size:16px; font-weight:500; line-height:24px; overflow-wrap:anywhere; }
+      .t3i-project-add-modal .t3i-modal-close { position:static; flex:none; padding:0; border-radius:8px; }
+      .t3i-project-add-modal .t3i-modal-panel { min-height:0; gap:16px; padding:8px 24px 0; overflow:auto; overscroll-behavior:contain; scrollbar-width:thin; }
+      .t3i-project-add-modal .t3i-modal-panel > * { flex:none; min-width:0; }
+      .t3i-project-add-modal .t3i-modal-help { color:var(--dsw-alias-label-secondary); font-size:12px; line-height:18px; }
+      .t3i-project-add-modal .t3i-custom-modes { gap:2px; padding:4px; border:0; border-radius:12px; background:var(--dsw-alias-interactive-bg-hover); }
+      .t3i-project-add-modal .t3i-mode-chip { min-width:0; border-radius:8px; line-height:20px; overflow-wrap:anywhere; }
+      .t3i-project-add-modal .t3i-mode-chip[data-active="true"] { box-shadow:0 1px 4px var(--dsw-alias-bg-mask-2); }
+      .t3i-project-field { display:flex; flex-direction:column; gap:6px; }
+      .t3i-project-field-label { font-size:12px; font-weight:400; line-height:18px; color:var(--dsw-alias-label-secondary); }
+      .t3i-project-name, .t3i-project-folders { box-sizing:border-box; width:100%; min-width:0; border:.5px solid var(--dsw-alias-border-l4); border-radius:16px; }
+      .t3i-project-name { height:44px; padding:7px 14px; background:transparent; color:var(--dsw-alias-label-primary); font:inherit; font-size:14px; line-height:22px; font-weight:400; }
+      .t3i-project-name::placeholder { opacity:1; color:var(--dsw-alias-label-secondary); }
+      .t3i-project-name:focus { border-color:var(--dsw-alias-state-business-primary); outline:1px solid var(--dsw-alias-state-business-primary); outline-offset:-1px; }
+      .t3i-project-name:disabled { color:var(--dsw-alias-label-secondary); }
+      .t3i-project-name:read-only { color:var(--dsw-alias-label-secondary); background:var(--dsw-alias-interactive-bg-hover); caret-color:transparent; cursor:default; }
+      .t3i-project-folders { overflow:hidden; }
+      .t3i-project-choices { list-style:none; margin:0; padding:0; overflow:auto; max-height:32vh; scrollbar-width:thin; }
+      .t3i-project-add-modal .t3i-project-choice, .t3i-project-folder-add, .t3i-project-remove, .t3i-project-make-main {
+        display:flex; align-items:center; gap:8px; border:0; font:inherit; font-size:13px; line-height:20px; background:transparent; color:var(--dsw-alias-label-secondary); cursor:pointer;
+      }
+      .t3i-project-folder-row, .t3i-project-folder-add, .t3i-project-add-modal .t3i-project-choice { box-sizing:border-box; display:flex; align-items:center; gap:8px; min-height:40px; width:100%; padding:0 14px; text-align:start; }
+      .t3i-project-add-modal .t3i-project-choice { padding-block:8px; }
+      .t3i-project-add-modal .t3i-settings-project-path { white-space:normal; overflow-wrap:anywhere; }
+      .t3i-project-folder-row { padding-inline-end:6px; font-size:13px; line-height:20px; }
+      .t3i-project-folder-row + .t3i-project-folder-row, .t3i-project-choices:not(:empty) + .t3i-project-folder-add,
+      .t3i-project-add-modal .t3i-project-choice + .t3i-project-choice { border-top:.5px solid var(--dsw-alias-border-l2); }
+      .t3i-project-folder-row > svg, .t3i-project-choice > svg { flex:none; color:var(--dsw-alias-menu-icon); }
+      .t3i-project-directory { display:flex; align-items:baseline; flex:1 1 0; min-width:0; white-space:nowrap; user-select:text; }
+      .t3i-project-leaf, .t3i-project-parent { min-width:0; overflow:hidden; text-overflow:ellipsis; }
+      .t3i-project-parent { color:var(--dsw-alias-label-secondary); }
+      .t3i-project-leaf { flex:none; max-width:75%; font-weight:500; }
+      .t3i-project-folder-row:focus-visible { outline:2px solid var(--dsw-alias-state-business-primary); outline-offset:-2px; }
+      .t3i-project-main-tag, .t3i-project-make-main { flex:none; max-width:44%; padding:4px 8px; font-size:12px; line-height:18px; overflow-wrap:anywhere; }
+      .t3i-project-main-tag { color:var(--dsw-alias-label-secondary); }
+      .t3i-project-make-main, .t3i-project-remove { border-radius:8px; min-height:28px; justify-content:center; }
+      .t3i-project-remove { width:28px; flex:none; padding:0; }
+      .t3i-project-add-modal .t3i-modal-footer { flex:none; flex-wrap:wrap; padding:20px 24px 24px; border:0; background:none; }
+      .t3i-project-add-modal .t3i-modal-btn { box-sizing:border-box; min-height:36px; height:auto; padding:6px 14px; border:.5px solid var(--dsw-alias-border-l3); border-radius:12px; font-size:14px; font-weight:400; line-height:22px; background:transparent; overflow-wrap:anywhere; }
+      .t3i-project-add-modal .t3i-modal-btn[data-primary="true"] { border-color:transparent; background:var(--dsw-alias-button-primary-fill); color:var(--dsw-alias-label-primary-foreground); }
+      .t3i-project-add-modal button:focus-visible { outline:2px solid var(--dsw-alias-state-business-primary); outline-offset:-2px; }
+      .t3i-project-add-modal .t3i-modal-btn:focus-visible { outline-offset:2px; }
+      .t3i-project-add-modal button:disabled { opacity:.4; cursor:not-allowed; }
+      @media (hover:hover) {
+        .t3i-project-add-modal button:not(:disabled):hover { color:var(--dsw-alias-label-primary); }
+        .t3i-project-add-modal button:not(.t3i-mode-chip):not(:disabled):hover { background:var(--dsw-alias-interactive-bg-hover); }
+        .t3i-project-add-modal .t3i-modal-btn[data-primary="true"]:hover:not(:disabled) { background:var(--dsw-alias-button-primary-hover); color:var(--dsw-alias-label-primary-foreground); opacity:1; }
+      }
+      @media (pointer:coarse) {
+        .t3i-project-name { font-size:16px; }
+        .t3i-project-add-modal :is(.t3i-modal-btn,.t3i-modal-close,.t3i-project-remove,.t3i-project-make-main,.t3i-mode-chip,.t3i-project-folder-add) { min-height:40px; }
+        .t3i-project-add-modal :is(.t3i-project-remove,.t3i-modal-close) { min-width:40px; }
+      }
+      @media (max-width:420px) {
+        .t3i-project-add-backdrop { padding:12px; }
+        .t3i-project-add-modal :is(.t3i-modal-header,.t3i-modal-panel,.t3i-modal-footer) { padding-inline:16px; }
+        .t3i-project-folder-row { gap:4px; padding-inline-start:10px; padding-block:4px; }
+        .t3i-project-directory { display:block; white-space:normal; overflow-wrap:anywhere; }
+      }
+      @media (max-height:320px) {
+        .t3i-project-add-backdrop { padding-block:8px; }
+        .t3i-project-add-backdrop .t3i-modal.t3i-project-add-modal { overflow:auto; overscroll-behavior:contain; }
+        .t3i-project-add-modal .t3i-modal-panel { flex:none; overflow:visible; }
+      }
+      .t3i-project-modal-path { padding:7px 10px; border:1px solid color-mix(in srgb, var(--dsw-alias-border-l1) 80%, transparent); border-radius:8px; background:color-mix(in srgb, var(--dsw-alias-bg-layer-2) 60%, transparent); color:var(--dsw-alias-label-secondary); font-family:ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size:12px; line-height:1.4; overflow-wrap:anywhere; }
+      .t3i-project-modal-status { font-size:12.5px; color:var(--dsw-alias-label-secondary); }
+      .t3i-archive-modal { width:min(460px,calc(100vw - 32px)); max-height:min(560px,calc(100vh - 48px)); overflow:hidden; }
+      .t3i-archive-modal .t3i-modal-header { flex:none; padding:20px 24px 12px; }
+      .t3i-archive-modal .t3i-modal-footer { flex:none; justify-content:flex-end; }
+      .t3i-archive-toolbar { display:flex; flex:none; align-items:center; justify-content:space-between; gap:12px; padding:8px 24px 10px; border-bottom:1px solid color-mix(in srgb, var(--dsw-alias-label-primary) 8%, transparent); }
+      .t3i-archive-select-all { display:inline-flex; align-items:center; gap:8px; color:var(--dsw-alias-label-primary); font-size:13px; font-weight:500; cursor:pointer; user-select:none; }
+      .t3i-archive-select-all[data-disabled="true"] { opacity:.45; cursor:not-allowed; }
+      .t3i-archive-count { color:var(--dsw-alias-label-secondary); font-size:12px; font-variant-numeric:tabular-nums; }
+      .t3i-archive-list { display:flex; flex:1; min-height:0; max-height:312px; flex-direction:column; gap:2px; padding:8px 14px 12px; overflow-y:auto; }
+      .t3i-archive-item { display:flex; align-items:center; gap:10px; padding:8px 10px; border-radius:8px; cursor:pointer; user-select:none; transition:background-color 120ms ease, opacity 120ms ease; }
+      .t3i-archive-item:hover:not([data-disabled="true"]) { background:var(--dsw-alias-interactive-bg-hover, rgb(38 49 72 / .06)); }
+      .t3i-archive-item[data-checked="false"] { opacity:.68; }
+      .t3i-archive-item[data-checked="false"]:hover { opacity:1; }
+      .t3i-archive-item[data-disabled="true"] { opacity:.45; cursor:not-allowed; }
+      .t3i-archive-checkbox { flex:none; width:15px; height:15px; margin:0; accent-color:var(--t3i-accent, #1b4ed8); cursor:pointer; }
+      .t3i-archive-checkbox:disabled { cursor:not-allowed; }
+      .t3i-archive-item-main { display:flex; flex:1; min-width:0; flex-direction:column; gap:1px; }
+      .t3i-archive-item-title { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--dsw-alias-label-primary); font-size:13.5px; font-weight:500; line-height:19px; }
+      .t3i-archive-item-meta { display:flex; align-items:center; gap:6px; min-width:0; color:var(--dsw-alias-label-secondary); font-size:12px; line-height:16px; }
+      .t3i-archive-item-ws { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+      .t3i-archive-item-time { flex:none; margin-left:auto; color:var(--dsw-alias-label-secondary); font-size:12px; font-variant-numeric:tabular-nums; }
+      .t3i-archive-empty { display:flex; flex:1; flex-direction:column; align-items:center; justify-content:center; gap:8px; padding:32px 24px; color:var(--dsw-alias-label-secondary); font-size:13.5px; line-height:1.5; text-align:center; }
       .t3i-preview-hint { color:var(--dsw-alias-state-error-primary); font-size:11px; line-height:1.4; white-space:normal; }
       .t3i-preview-hint[data-cold="true"] { color:var(--dsw-alias-label-secondary); }
       .t3i-context-menu { position:fixed; z-index:1000; min-width:184px; padding:5px; border:1px solid var(--dsw-alias-border-l1); border-radius:11px; background:var(--dsw-alias-bg-layer-1); box-shadow:0 12px 32px rgb(0 0 0 / .32); }
@@ -2550,6 +3215,7 @@ window.__ModuleLoader__.load({
         .t3i-item[data-variant="compact"] .t3i-slim-action { position:static; pointer-events:auto; opacity:1; padding:0 4px; }
         .t3i-item[data-variant="card"] .t3i-status-slot-label:not([data-interactive="true"]) { position:absolute; right:0; opacity:0; pointer-events:none; }
         .t3i-item[data-variant="card"] .t3i-status-slot-actions { position:static; pointer-events:auto; opacity:1; }
+        .t3i-project-row .t3i-project-row-actions { opacity:1; max-width:56px; pointer-events:auto; }
       }
       @media (prefers-reduced-motion: no-preference) { .t3i-row, .t3i-icon-button { transition:background-color 120ms ease,color 120ms ease; } }
 
@@ -2557,18 +3223,38 @@ window.__ModuleLoader__.load({
       .t3i-foot { position:relative; display:flex; flex:none; align-items:center; gap:4px; padding:4px 8px 8px; border-top:0; }
       .t3i-foot .t3i-icon-button { width:32px; height:32px; }
       .t3i-foot-panel-glyph { display:inline-flex; flex:none; align-items:center; justify-content:center; width:16px; height:16px; line-height:0; }
-      .t3i-foot-panel-glyph > svg { display:block; flex:none; }
+      .t3i-foot-panel-glyph svg { display:block; flex:none; }
       .t3i-foot-panel[data-active="true"]::after, .t3i-foot-panels-more[aria-expanded="true"]::after { display:none; }
       .t3i-foot-panels-menu { position:fixed; z-index:900; display:flex; flex-direction:column; gap:1px; min-width:184px; max-width:min(240px, calc(100vw - 16px)); max-height:min(16rem, 60vh); overflow:auto; scrollbar-width:none; padding:4px; border:1px solid var(--dsw-alias-border-l1); border-radius:10px; background:var(--dsw-alias-bg-layer-1); box-shadow:0 14px 36px -16px rgb(0 0 0 / .45); transform-origin:bottom left; animation:t3i-pop-in 150ms ease-out; }
       .t3i-foot-panel-option[data-active="true"] { color:var(--dsw-alias-label-primary); background:var(--t3i-control-active); }
       .t3i-foot-panel-check { flex:none; margin-left:auto; color:var(--t3i-accent, #1b4ed8); }
+      .t3i-foot-menu-separator { flex:none; height:1px; margin:3px 6px; background:var(--dsw-alias-border-l1); }
+      .t3i-foot-action-option .t3i-foot-panel-glyph svg { width:16px; height:16px; }
       .t3i-foot-undo { display:flex; flex:1; min-width:0; height:24px; flex-direction:row-reverse; flex-wrap:wrap; justify-content:flex-start; align-items:center; gap:0 4px; overflow:hidden; margin:0 2px; font-size:11px; line-height:24px; white-space:nowrap; color:var(--t3i-secondary-label); opacity:0; transition:opacity 200ms ease-out; }
       .t3i-foot-undo[data-live="true"] { opacity:1; }
       .t3i-foot-undo .t3i-foot-undo-text { flex:none; }
       .t3i-foot-undo button { display:inline-flex; flex:none; align-items:center; gap:3px; border:0; background:transparent; color:var(--dsw-alias-label-primary); font:inherit; font-size:11px; cursor:pointer; padding:2px 4px; border-radius:4px; }
       .t3i-foot-undo button:hover { background:var(--t3i-control-hover); }
       .t3i-foot-undo button:disabled { opacity:.45; cursor:not-allowed; }
+      .t3i-foot-archive { position:relative; flex:none; }
+      .t3i-foot-archive-badge { position:absolute; top:1px; right:1px; display:inline-flex; align-items:center; justify-content:center; min-width:14px; height:14px; padding:0 3.5px; border-radius:999px; background:color-mix(in srgb, var(--dsw-alias-label-primary) 13%, var(--t3i-sidebar-background, var(--dsw-specific-sidebar-fill, #f9fafb))); color:var(--dsw-alias-label-primary); box-shadow:0 0 0 1.5px var(--t3i-sidebar-background, var(--dsw-specific-sidebar-fill, #f9fafb)); font-size:9.5px; font-weight:600; line-height:1; font-variant-numeric:tabular-nums; pointer-events:none; }
+      body[data-ds-dark-theme] .t3i-foot-archive-badge { background:color-mix(in srgb, var(--dsw-alias-label-primary) 18%, var(--t3i-sidebar-background, var(--dsw-specific-sidebar-fill, #1b1b1c))); }
+      /* Fixed Soma entry pinned between header and scrollable thread list */
+      .t3i-sa-dock { flex:none; padding:0 8px 6px; margin-bottom:2px; border-bottom:1px solid color-mix(in srgb, var(--dsw-alias-border-l1) 65%, transparent); -webkit-app-region:no-drag; app-region:no-drag; }
+      .t3i-sa-entry { display:flex; align-items:center; gap:9px; width:100%; height:34px; padding:0 10px; border:0; border-radius:6px; background:transparent; color:var(--dsw-alias-label-primary); font:inherit; font-size:13.5px; font-weight:500; line-height:20px; text-align:left; cursor:pointer; transition:background-color 120ms ease, color 120ms ease; }
+      .t3i-sa-entry:hover:not([aria-current="page"]) { background:var(--t3i-row-hover); }
+      .t3i-sa-entry[aria-current="page"] { background:var(--t3i-row-active); box-shadow:var(--t3i-row-active-shadow); font-weight:600; }
+      .t3i-sa-entry:focus-visible { outline:2px solid var(--t3i-accent, #1b4ed8); outline-offset:-2px; }
+      .t3i-sa-entry[aria-current="page"]:focus-visible { outline:none; }
+      .t3i-sa-icon { display:inline-flex; flex:none; align-items:center; justify-content:center; width:16px; height:16px; color:var(--t3i-accent, #1b4ed8); line-height:0; }
+      .t3i-sa-icon svg { display:block; flex:none; }
+      .t3i-sa-label { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+      .t3i-sa-badge { display:inline-flex; flex:none; align-items:center; justify-content:center; min-width:18px; height:18px; padding:0 5px; border-radius:999px; background:var(--t3i-accent, #1b4ed8); color:#fff; font-size:11px; font-weight:600; line-height:1; font-variant-numeric:tabular-nums; }
+      .t3i-sa-working { display:inline-flex; flex:none; align-items:center; gap:4px; font-size:11.5px; font-weight:500; font-variant-numeric:tabular-nums; color:#1447e6; }
+      body[data-ds-dark-theme] .t3i-sa-working { color:#60a5fa; }
+      .t3i-sa-working-dot { width:6px; height:6px; border-radius:999px; background:currentColor; }
       @media (prefers-reduced-motion: reduce) {
+        .t3i-sa-entry,
         .t3i-section-chevron,
         .t3i-item[data-drag-peer="true"],
         .t3i-drag-peer,
@@ -2598,45 +3284,61 @@ window.__ModuleLoader__.load({
 
       /* Collapsed 56px rail (36x36 control track in DSH >=0.2.2-rc.3) */
       .t3i-root:not([data-wide="true"]) { flex:none; align-items:center; }
-      .t3i-root:not([data-wide="true"]) .t3i-head { padding:0; display:flex; flex-direction:column; align-items:center; }
+      .t3i-root:not([data-wide="true"]) .t3i-head { padding:0; display:flex; flex-direction:column; align-items:center; gap:4px; }
       .t3i-root:not([data-wide="true"]) .t3i-icon-button { width:36px; height:36px; border-radius:var(--dsw-radius-md, 12px); color:var(--dsw-alias-label-primary); }
+      .t3i-root:not([data-wide="true"]) .t3i-rail-unread::after { content:''; position:absolute; right:6px; top:6px; width:7px; height:7px; border-radius:999px; background:#007a55; box-shadow:0 0 0 2px var(--t3i-sidebar-background, var(--dsw-specific-sidebar-fill, #f9fafb)); }
+      body[data-ds-dark-theme] .t3i-root:not([data-wide="true"]) .t3i-rail-unread::after { background:#34d399; }
+      .t3i-root:not([data-wide="true"]) .t3i-rail-sa[data-active="true"]:not(.t3i-rail-sa-attention)::after { display:none; }
+      .t3i-root:not([data-wide="true"]) .t3i-rail-sa-attention::after { content:''; position:absolute; right:6px; top:6px; width:7px; height:7px; border-radius:999px; background:var(--t3i-accent, #1b4ed8); box-shadow:0 0 0 2px var(--t3i-sidebar-background, var(--dsw-specific-sidebar-fill, #f9fafb)); }
 
-      /* Host shell adaptation — applies only while the Inbox owns a wide sidebar (DSH 0.2.2-rc.1 & 0.2.2-rc.3+). */
-      html[data-t3-inbox="wide"] .kB3qhq_newSessionRow,
-      html[data-t3-inbox="wide"] .kB3qhq_newSession,
-      html[data-t3-inbox="wide"] .kB3qhq_footArea,
-      html[data-t3-inbox="wide"] .kB3qhq_scrollFade { display:none !important; }
+      /* Host shell adaptation — hash-agnostic across DSH Desktop, Web, and future builds (e.g. .kB3qhq_*, .wtg9ga_*, .hHd-Xa_*). */
+      /* The native footArea stays mounted but hidden: its sidebar.footer.action buttons open from the footer More menu. */
+      html[data-t3-inbox="wide"] :is(${hostCls('newSessionRow')},${hostCls('newSession')},${hostCls('footArea')},${hostCls('settingsArea')},${hostCls('scrollFade')}) { display:none !important; }
       html[data-t3-inbox-background="t3"] body { --t3i-sidebar-background:${DEFAULT_SIDEBAR_APPEARANCE.light}; }
       html[data-t3-inbox-background="t3"] body[data-ds-dark-theme] { --t3i-sidebar-background:${DEFAULT_SIDEBAR_APPEARANCE.dark}; }
       html[data-t3-inbox-background="custom"] body { --t3i-sidebar-background:var(--t3i-sidebar-light); }
       html[data-t3-inbox-background="custom"] body[data-ds-dark-theme] { --t3i-sidebar-background:var(--t3i-sidebar-dark); }
       html[data-t3-inbox="wide"]:is([data-t3-inbox-background="t3"],[data-t3-inbox-background="custom"])
-        :is(.t3i-root[data-wide="true"],.kB3qhq_root,.kB3qhq_topStrip,.kB3qhq_panelList) { background-color:var(--t3i-sidebar-background); }
-      html[data-t3-inbox="wide"] .kB3qhq_topStrip { height:44px; padding:6px 12px 0; }
-      html[data-t3-inbox="wide"] .kB3qhq_logoRow { height:40px; padding:4px 4px 4px 8px; margin:0; gap:6px; background:transparent; }
-      html[data-t3-inbox="wide"] .kB3qhq_topStrip + .kB3qhq_logoRow { position:relative; z-index:1; height:44px; margin:-44px calc(44px - var(--dsh-sidebar-inline-padding, 8px)) 0 calc(88px - var(--dsh-sidebar-inline-padding, 8px)); padding:6px 0 0; }
-      html[data-t3-inbox="wide"][data-fullscreen] .kB3qhq_topStrip + .kB3qhq_logoRow { margin:-44px calc(12px - var(--dsh-sidebar-inline-padding, 8px)) 0 calc(48px - var(--dsh-sidebar-inline-padding, 8px)); }
-      html[data-t3-inbox="wide"] .kB3qhq_logoRow .kB3qhq_brand { display:flex; align-items:center; flex:1; min-width:0; container-type:inline-size; }
-      html[data-t3-inbox="wide"] .kB3qhq_logoRow .kB3qhq_brandIdentity { height:18px; gap:4px; }
-      html[data-t3-inbox="wide"] .kB3qhq_logoRow .kB3qhq_brandMark { display:none; }
-      html[data-t3-inbox="wide"] .kB3qhq_logoRow .kB3qhq_brandMark svg { display:block; width:16px; height:16px; }
-      html[data-t3-inbox="wide"] .kB3qhq_logoRow .kB3qhq_brandName { height:18px; font-size:13px; line-height:18px; letter-spacing:0.02em; }
-      html[data-t3-inbox="wide"] .kB3qhq_logoRow .kB3qhq_brandName svg { display:block; height:18px; width:auto; overflow:visible; }
-      html[data-t3-inbox="wide"] .kB3qhq_logoRow .kB3qhq_brandName svg > rect { display:none; }
-      html[data-t3-inbox="wide"] .kB3qhq_logoRow .kB3qhq_brandName svg > g[clip-path*="badge"] { clip-path:none; transform-box:fill-box; transform-origin:left bottom; transform:translate(-5.5px, 2.3px) scale(1.24); }
-      html[data-t3-inbox="wide"] .kB3qhq_logoRow .kB3qhq_brandName svg > g[clip-path*="badge"] path { fill:var(--dsw-alias-label-secondary); }
-      html[data-t3-inbox="wide"] body[data-ds-dark-theme] .kB3qhq_logoRow .kB3qhq_brandName svg > g[clip-path*="badge"] path { fill:color-mix(in srgb, var(--dsw-alias-label-primary) 58%, transparent); }
-      html[data-t3-inbox="wide"] .kB3qhq_logoRow .kB3qhq_fallbackBrandName { font-size:13px; line-height:18px; }
-      html[data-t3-inbox="wide"] .kB3qhq_logoRow .kB3qhq_localBuildBrand { height:18px; }
-      @container (max-width: 120px) { html[data-t3-inbox="wide"] .kB3qhq_logoRow .kB3qhq_brandMark { display:inline-flex; } html[data-t3-inbox="wide"] .kB3qhq_logoRow .kB3qhq_brandName { display:none; } }
-      html[data-t3-inbox="wide"] .kB3qhq_regionArea { flex:1; min-height:0; margin:0 calc(-1 * var(--dsh-sidebar-inline-padding, 8px)) -6px; padding:0; }
-      html[data-t3-inbox="wide"] .kB3qhq_scrollRegion { margin:0 calc(-1 * var(--dsh-sidebar-inline-padding, 8px)) -6px; container-type:normal; }
-      html[data-t3-inbox="wide"] .kB3qhq_scrollArea { display:flex; flex-direction:column; flex:1; min-height:0; margin:0; padding:0; overflow:hidden; }
-      html[data-t3-inbox="wide"] .kB3qhq_scrollArea::before,
-      html[data-t3-inbox="wide"] .kB3qhq_scrollArea::after { display:none !important; }
-      html[data-t3-inbox="wide"] .kB3qhq_scrollRegion .kB3qhq_regionArea { flex:1; min-height:0; margin:0; padding:0; }
-      html[data-t3-inbox="wide"][data-t3-inbox-nav="off"] .kB3qhq_panelList { display:none !important; }
-      html[data-t3-inbox="wide"][data-t3-inbox-nav="on"] .kB3qhq_panelList { margin:0; padding:6px var(--dsh-sidebar-inline-padding, 8px) 4px; }
+        :is(.t3i-root[data-wide="true"],.kB3qhq_root,.wtg9ga_root,.hHd-Xa_root,${hostCls('topStrip')},${hostCls('panelList')}) { background-color:var(--t3i-sidebar-background); }
+      html[data-t3-inbox="wide"]:is([data-t3-inbox-background="t3"],[data-t3-inbox-background="custom"])
+        ${hostCls('root')}:has(${hostCls('regionArea')},${hostCls('panelList')}) { background-color:var(--t3i-sidebar-background); }
+      html[data-t3-inbox="wide"] ${hostCls('topStrip')} { height:44px; padding:6px 12px 0; }
+      html[data-t3-inbox="wide"] ${hostCls('logoRow')} { height:40px; padding:4px 4px 4px 8px; margin:0; gap:6px; background:transparent; }
+      html[data-t3-inbox="wide"] ${hostCls('topStrip')} + ${hostCls('logoRow')} { position:relative; z-index:1; height:44px; margin:-44px calc(44px - var(--dsh-sidebar-inline-padding, 8px)) 0 calc(88px - var(--dsh-sidebar-inline-padding, 8px)); padding:6px 0 0; }
+      html[data-t3-inbox="wide"][data-fullscreen] ${hostCls('topStrip')} + ${hostCls('logoRow')} { margin:-44px calc(12px - var(--dsh-sidebar-inline-padding, 8px)) 0 calc(48px - var(--dsh-sidebar-inline-padding, 8px)); }
+      html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('brand')} { display:flex; align-items:center; flex:1; min-width:0; container-type:inline-size; }
+      html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('brandIdentity')} { height:18px; gap:4px; }
+      html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('brandMark')} { display:inline-flex; }
+      html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('brandMark')} svg { display:block; width:16px; height:16px; }
+      html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('brandName')} { height:18px; font-size:13px; line-height:18px; letter-spacing:0.02em; }
+      html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('brandName')} svg { display:block; height:18px; width:auto; overflow:visible; }
+      html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('brandName')} svg > rect { display:none; }
+      html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('brandName')} svg > g[clip-path*="whale"] { display:none; }
+      html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('brandName')} svg > g[clip-path*="badge"] { clip-path:none; transform-box:fill-box; transform-origin:left bottom; transform:translate(-5.5px, 2.3px) scale(1.24); }
+      html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('brandName')} svg > g[clip-path*="badge"] path { fill:var(--dsw-alias-label-secondary); }
+      html[data-t3-inbox="wide"] body[data-ds-dark-theme] ${hostCls('logoRow')} ${hostCls('brandName')} svg > g[clip-path*="badge"] path { fill:color-mix(in srgb, var(--dsw-alias-label-primary) 58%, transparent); }
+      html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('fallbackBrandName')} { font-size:13px; line-height:18px; }
+      html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('localBuildBrand')} { height:18px; }
+      @container (max-width: 120px) { html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('brandMark')} { display:inline-flex; } html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('brandName')} { display:none; } }
+      html[data-t3-inbox="wide"] ${hostCls('regionArea')} { flex:1; min-height:0; margin:0 calc(-1 * var(--dsh-sidebar-inline-padding, 8px)) -6px; padding:0; }
+      html[data-t3-inbox="wide"] ${hostCls('scrollRegion')} { margin:0 calc(-1 * var(--dsh-sidebar-inline-padding, 8px)) -6px; container-type:normal; }
+      html[data-t3-inbox="wide"] ${hostCls('scrollArea')} { display:flex; flex-direction:column; flex:1; min-height:0; margin:0; padding:0; overflow:hidden; }
+      html[data-t3-inbox="wide"] ${hostCls('scrollArea')}::before,
+      html[data-t3-inbox="wide"] ${hostCls('scrollArea')}::after { display:none !important; }
+      html[data-t3-inbox="wide"] ${hostCls('scrollRegion')} ${hostCls('regionArea')} { flex:1; min-height:0; margin:0; padding:0; }
+      html[data-t3-inbox="wide"][data-t3-inbox-nav="off"] ${hostCls('panelList')} { display:none !important; }
+      html[data-t3-inbox="wide"][data-t3-inbox-nav="on"] ${hostCls('panelList')} { margin:0; padding:6px var(--dsh-sidebar-inline-padding, 8px) 4px; }
+      html[data-t3-inbox="wide"] ${hostCls('root')}:not(${hostCls('collapsed')}) ${hostCls('scrollRegion')} { container-type:normal; }
+      /* Windows Electron caption chrome (html[data-windows-titlebar]): keep fixed .toggle at left:12px and collapsed .newSession at left:48px unobstructed. */
+      html[data-windows-titlebar][data-t3-inbox="wide"]:is([data-t3-inbox-background="t3"],[data-t3-inbox-background="custom"]) ${hostCls('frame')}:has(> ${hostCls('sidebarCol')}),
+      html[data-windows-titlebar][data-t3-inbox="wide"]:is([data-t3-inbox-background="t3"],[data-t3-inbox-background="custom"]) ${hostCls('frame')}:has(> ${hostCls('sidebarCol')})::before,
+      html[data-windows-titlebar][data-t3-inbox="wide"]:is([data-t3-inbox-background="t3"],[data-t3-inbox-background="custom"]) ${hostCls('sidebarCol')} { background-color:var(--t3i-sidebar-background); }
+      html[data-windows-titlebar][data-t3-inbox="wide"] ${hostCls('root')}:not(${hostCls('collapsed')}) ${hostCls('logoRow')} { height:40px; padding:0; margin:0; gap:6px; background:transparent; }
+      html[data-windows-titlebar][data-t3-inbox="wide"] ${hostCls('root')}${hostCls('collapsed')} ${hostCls('logoRow')} { height:0; padding:0; margin:0; }
+      html[data-windows-titlebar][data-t3-inbox="wide"] ${hostCls('root')}:not(${hostCls('collapsed')}) ${hostCls('logoRow')} ${hostCls('brand')} { padding:0 8px; box-sizing:border-box; }
+      html[data-windows-titlebar][data-t3-inbox="wide"] ${hostCls('logoRow')} :is(${hostCls('brandIdentity')},${hostCls('brandMark')}) { transform:none; }
+      html[data-windows-titlebar][data-t3-inbox="wide"] ${hostCls('collapsed')} :is(${hostCls('newSessionRow')},${hostCls('newSession')}) { display:flex !important; }
+      html[data-windows-titlebar][data-t3-inbox="wide"] ${hostCls('collapsed')} :is(${hostCls('panelList')},${hostCls('regionArea')}) { display:none !important; }
       .t3i-sidebar-switch-icon { display:block; }
     `;
 
@@ -2680,6 +3382,8 @@ window.__ModuleLoader__.load({
         sliders: [['path',{d:'M20 7h-9'}],['path',{d:'M14 17H5'}],['circle',{cx:17,cy:17,r:3}],['circle',{cx:7,cy:7,r:3}]],
         moreHorizontal: [['circle',{cx:12,cy:12,r:1}],['circle',{cx:19,cy:12,r:1}],['circle',{cx:5,cy:12,r:1}]],
         panels: [['rect',{width:7,height:7,x:3,y:3,rx:1}],['rect',{width:7,height:7,x:14,y:3,rx:1}],['rect',{width:7,height:7,x:14,y:14,rx:1}],['rect',{width:7,height:7,x:3,y:14,rx:1}]],
+        pencil: [['path',{d:'M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z'}],['path',{d:'m15 5 4 4'}]],
+        trash: [['path',{d:'M3 6h18'}],['path',{d:'M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6'}],['path',{d:'M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2'}]],
       };
       const attrs = { width:size, height:size, className, viewBox:'0 0 24 24', fill:'none', stroke:'currentColor', strokeWidth:2, strokeLinecap:'round', strokeLinejoin:'round', 'aria-hidden':true };
       const nodes = icons[name] ?? icons.inbox;
@@ -2792,16 +3496,51 @@ window.__ModuleLoader__.load({
           h('text',{x:8,y:10.8,textAnchor:'middle',fill:'currentColor',fontSize:8.25,fontWeight:700,textLength:glyphCount === 1 ? 6 : 12,lengthAdjust:'spacingAndGlyphs',textRendering:'geometricPrecision'},identity.monogram)));
     }
 
+    function searchInput(value) {
+      // DSH limits the query to 500 UTF-16 code units. Do not split a surrogate pair.
+      return value.replaceAll('\0', '').slice(0, 500).replace(/[\uD800-\uDBFF]$/, '');
+    }
+
+    function contentSearch(sessions) {
+      if (typeof sessions?.searchStream !== 'function') {
+        return typeof sessions?.search === 'function' ? (query, signal) => sessions.search(query, signal) : null;
+      }
+      return async (query, signal, onBatch, archived = 'include') => {
+        const items = [];
+        async function page(request) {
+          signal.throwIfAborted();
+          for await (const frame of sessions.searchStream(request, signal)) {
+            signal.throwIfAborted();
+            if (frame.type === 'done') return frame;
+            if (frame.type === 'matches') {
+              items.push(...frame.items);
+              onBatch?.(frame.items);
+            }
+          }
+          signal.throwIfAborted();
+          throw new Error('Session search ended without a done frame');
+        }
+        let done = await page({ query, archived });
+        // Project filtering and title de-duplication can hide an entire first page.
+        // Bound the extra work to one expanded window, then prompt for a narrower query.
+        if (done.hasMore && done.available && items.length) {
+          const seen = [...new Set(items.map((item) => item.sessionId))];
+          done = await page({ query, archived, expanded:true, continuation:true, seen });
+        }
+        return { ...done, items };
+      };
+    }
+
     function inboxRemote(ctx) {
-      const service = ctx.get('remote.t3Inbox');
+      const service = ctx.get('remote:t3InboxPlus') ?? ctx.get('remote.t3InboxPlus');
       if (!service) throw new Error('Inbox Remote namespace is not mounted');
       return service;
     }
-    function codec(name, schema) { return { mode:'strict', typeSymbol:`dsh-t3-inbox#${name}`, create:() => schema }; }
+    function codec(name, schema) { return { mode:'strict', typeSymbol:`dsh-t3-inbox-plus#${name}`, create:() => schema }; }
     function parameter(name, schema) { return { name, wire:name, source:'json', codec:codec(name,schema), strictCodec:codec(`${name}:strict`,schema) }; }
     function descriptor(method, request, result, mode) {
       return {
-        id:`dsh-t3-inbox#t3Inbox/${method}`, service:'t3Inbox', namespace:'t3Inbox', method,
+        id:`dsh-t3-inbox-plus#t3InboxPlus/${method}`, service:'t3InboxPlus', namespace:'t3InboxPlus', method,
         invocation:{kind:'direct'}, parameters:[parameter('request',request)], cancellation:{parameter:'signal'},
         result:codec(`${method}:result`,result), ...(mode ? {mode} : {}),
       };
@@ -2814,7 +3553,7 @@ window.__ModuleLoader__.load({
         until:z.string().datetime().optional(), targetOperationId:z.string().min(8).max(128).optional(),
         at:z.number().int().positive().max(8640000000000000).optional(),
       });
-      await ctx.remote.$mount({ package:'dsh-t3-inbox', descriptors:[
+      await ctx.remote.$mount({ package:'dsh-t3-inbox-plus', descriptors:[
         descriptor('snapshot',z.strictObject({}),z.json()),
         descriptor('follow',z.strictObject({}),z.json(),'stream'),
         descriptor('act',action,z.json()),
@@ -2828,7 +3567,7 @@ window.__ModuleLoader__.load({
     }
 
     function readMode() {
-      try { return localStorage.getItem('dsh-t3-inbox:mode') === 'native' ? 'native' : 'inbox'; }
+      try { return localStorage.getItem('dsh-t3-inbox-plus:mode') === 'native' ? 'native' : 'inbox'; }
       catch { return 'inbox'; }
     }
     function normalizePanelsPosition(value) {
@@ -2840,7 +3579,7 @@ window.__ModuleLoader__.load({
       try {
         const saved = localStorage.getItem(GLOBAL_PANELS_KEY);
         if (saved === 'footer' || saved === 'top' || saved === 'hidden') return saved;
-        return localStorage.getItem('dsh-t3-inbox:panels') === 'on' ? 'top' : 'footer';
+        return localStorage.getItem('dsh-t3-inbox-plus:panels') === 'on' ? 'top' : 'footer';
       } catch {
         return 'footer';
       }
@@ -2910,22 +3649,22 @@ window.__ModuleLoader__.load({
     }
     function readWorkingShelfEnabled() {
       try {
-        const raw = localStorage.getItem('dsh-t3-inbox:working-shelf');
+        const raw = localStorage.getItem('dsh-t3-inbox-plus:working-shelf');
         return raw !== 'off' && raw !== 'false';
       } catch { return true; }
     }
     function readTimeFormat() {
       try {
-        const raw = localStorage.getItem('dsh-t3-inbox:time-format');
+        const raw = localStorage.getItem('dsh-t3-inbox-plus:time-format');
         return raw === '12-hour' || raw === '24-hour' ? raw : 'locale';
       } catch { return 'locale'; }
     }
     const SETTLED_INITIAL_COUNT = 10;
     const SETTLED_PAGE_COUNT = 25;
     const SHELF_EXPANDED_KEYS = {
-      working:'dsh-t3-inbox:working-expanded',
-      snoozed:'dsh-t3-inbox:snoozed-expanded',
-      settled:'dsh-t3-inbox:settled-expanded',
+      working:'dsh-t3-inbox-plus:working-expanded',
+      snoozed:'dsh-t3-inbox-plus:snoozed-expanded',
+      settled:'dsh-t3-inbox-plus:settled-expanded',
     };
     function readShelfExpanded(key) {
       try { return JSON.parse(localStorage.getItem(key)) === true; }
@@ -2936,7 +3675,7 @@ window.__ModuleLoader__.load({
     }
     function readVisited() {
       try {
-        const parsed = JSON.parse(localStorage.getItem('dsh-t3-inbox:visited') || '{}');
+        const parsed = JSON.parse(localStorage.getItem('dsh-t3-inbox-plus:visited') || '{}');
         return Object.fromEntries(Object.entries(parsed).filter(([id,time]) => typeof id === 'string' && Number.isFinite(time) && time >= 0));
       } catch { return {}; }
     }
@@ -2946,7 +3685,7 @@ window.__ModuleLoader__.load({
       if (!changed.length) return {};
       const next = {...visited};
       for (const id of changed) next[id] = at;
-      try { localStorage.setItem('dsh-t3-inbox:visited',JSON.stringify(next)); } catch {}
+      try { localStorage.setItem('dsh-t3-inbox-plus:visited',JSON.stringify(next)); } catch {}
       return {visited:next};
     }
     function createViewStore() {
@@ -2959,10 +3698,10 @@ window.__ModuleLoader__.load({
         workingShelfEnabled:readWorkingShelfEnabled(),
         timeFormat:readTimeFormat(),
         settledLimit:SETTLED_INITIAL_COUNT, selectedIds:[], anchorId:null, filterOpen:false,
-        panelsPosition:readPanelsPosition(), globalPanels:[],
+        panelsPosition:readPanelsPosition(), globalPanels:[], hasFooterActions:false,
         sidebarAppearance:readSidebarAppearance(),
         remote:null, error:null, actionError:null, errorToast:null, lastAction:null, slotError:null, pendingActions:{}, optimisticCards:{}, undo:null, navigationCapable:false,
-        navigationEpoch:0, viewRevision:0, panelKey:'conversation', currentSessionId:null,
+        navigationEpoch:0, viewRevision:0, statusRevision:0, panelKey:'conversation', currentSessionId:null,
         navigationOwner:null, pendingNavigation:null, customSnoozeSessionId:null, customSnoozeSessionIds:null, editSnoozeShortcuts:false,
       };
       const listeners = new Set();
@@ -2971,6 +3710,10 @@ window.__ModuleLoader__.load({
         subscribe:(fn) => { listeners.add(fn); return () => listeners.delete(fn); },
         set:(patch) => { snapshot = {...snapshot,...patch}; for (const fn of listeners) fn(); },
       };
+    }
+    function hasUsableRemote(snapshot) {
+      const remote = snapshot?.remote;
+      return Boolean(remote && (remote.phase === 'ready' || (remote.cards?.length ?? 0) > 0));
     }
     function useView(runtime) { return React.useSyncExternalStore(runtime.store.subscribe,runtime.store.getSnapshot); }
     const PLURAL_RULES_CACHE = new Map();
@@ -3098,7 +3841,7 @@ window.__ModuleLoader__.load({
         })),
         home:Boolean(document.querySelector('.t3i-home')),
         styleInstalled:Boolean(document.querySelector('style[data-t3-inbox]')),
-        modeButtons:[...document.querySelectorAll('.kB3qhq_panelRow:has(.t3i-sidebar-switch-icon)')].map((element) => ({visible:element.getClientRects().length>0,label:element.getAttribute('aria-label')})),
+        modeButtons:[...new Set([...document.querySelectorAll('.t3i-sidebar-switch-icon')].map((icon) => icon.closest?.(hostCls('panelRow'))).filter(Boolean))].map((element) => ({visible:element.getClientRects().length>0,label:element.getAttribute('aria-label')})),
         wide:view.wide,
         viewport:typeof window === 'undefined' ? null : {width:window.innerWidth,height:window.innerHeight,screenX:window.screenX,screenY:window.screenY,outerHeight:window.outerHeight},
         visibility:document.visibilityState,
@@ -3160,7 +3903,7 @@ window.__ModuleLoader__.load({
       );
     }
     const sharedModel = (() => {
-      try { return require('dsh-t3-inbox/model'); } catch { return null; }
+      try { return require('dsh-t3-inbox-plus/model'); } catch { return null; }
     })();
     const sharedFormatSidebarRelativeTime = sharedModel?.formatSidebarRelativeTime ?? null;
     const sharedActivityTimestamp = sharedModel?.activityTimestamp ?? null;
@@ -4079,15 +4822,71 @@ window.__ModuleLoader__.load({
         },children),
         h(ActionTooltipPopup,{tip,tipRef,content:tooltip,subcontent:tooltipSub}));
     }
+    function createCardDragPreview(event, sourceEl) {
+      if (!sourceEl || typeof event?.dataTransfer?.setDragImage !== 'function') return () => {};
+      const doc = sourceEl.ownerDocument;
+      if (!doc?.body) return () => {};
+      const rect = sourceEl.getBoundingClientRect?.();
+      if (!rect || !(rect.width > 0) || !(rect.height > 0)) return () => {};
+      const style = doc.defaultView?.getComputedStyle?.(sourceEl);
+      const copy = sourceEl.cloneNode(true);
+      for (const attr of ['id', 'data-session-id', 'data-drag-item-id', 'data-sidebar-row', 'data-dragging', 'data-drag-peer']) {
+        copy.removeAttribute?.(attr);
+      }
+      for (const node of copy.querySelectorAll?.('[id],[data-session-id],[data-drag-item-id],[data-sidebar-row]') ?? []) {
+        node.removeAttribute('id');
+        node.removeAttribute('data-session-id');
+        node.removeAttribute('data-drag-item-id');
+        node.removeAttribute('data-sidebar-row');
+      }
+      for (const control of copy.querySelectorAll?.('button, a[href], input, select, textarea, [tabindex], [contenteditable]') ?? []) {
+        control.tabIndex = -1;
+      }
+      if (copy.style) copy.style.transform = '';
+      const host = doc.createElement('div');
+      host.className = 't3i-drag-preview';
+      host.setAttribute('data-t3i-drag-preview', 'true');
+      host.setAttribute('aria-hidden', 'true');
+      try { host.inert = true; } catch {}
+      host.style.left = `${-Math.ceil(rect.width) - 32}px`;
+      host.style.width = `${Math.ceil(rect.width)}px`;
+      host.style.height = `${Math.ceil(rect.height)}px`;
+      if (style?.font) host.style.font = style.font;
+      if (style?.color) host.style.color = style.color;
+      host.append(copy);
+      doc.body.append(host);
+      try {
+        const offsetX = Number.isFinite(event.clientX) ? Math.max(0, Math.min(rect.width, event.clientX - rect.left)) : 16;
+        const offsetY = Number.isFinite(event.clientY) ? Math.max(0, Math.min(rect.height, event.clientY - rect.top)) : 16;
+        event.dataTransfer.setDragImage(host, offsetX, offsetY);
+      } catch {
+        host.remove();
+        return () => {};
+      }
+      return () => { host.remove(); };
+    }
     function SearchResultRow({ card, query, ranges = null, snippet = null, snippetRanges = null, optionId = undefined, active, routeActive = false, runtime, onHover, t }) {
       const nowMinute = useNowMinute();
       const rowRef = React.useRef(null);
+      const dragPreviewCleanupRef = React.useRef(null);
       const { preview, previewRef, showPreview, hidePreview } = useThreadPreview(rowRef, card.sessionId);
       const time = relativeTime(cardActivityAt(card), nowMinute * 60000, runtime.locale(), t);
       const settled = card.section === 'settled';
       const ws = workspaceInfo(card);
+      const sessionDraggable = Boolean(card?.sessionId && !card.blank && !card.archived);
+      React.useEffect(() => () => { dragPreviewCleanupRef.current?.(); dragPreviewCleanupRef.current = null; }, []);
       return h(React.Fragment,null,
-        h('button',{ref:rowRef,id:optionId,type:'button',role:'option',className:'t3i-search-row','data-session-id':card.sessionId,'data-active':active ? 'true' : undefined,'data-settled':settled ? 'true' : undefined,'aria-selected':active,'aria-current':routeActive ? 'page' : undefined,onMouseMove:onHover,onMouseEnter:showPreview,onMouseLeave:() => hidePreview({ fromPointer:true }),onClick:() => { hidePreview({ force:true }); runtime.changeView({search:''}); runtime.openCard(card); }},
+        h('button',{ref:rowRef,id:optionId,type:'button',role:'option',className:'t3i-search-row','data-session-id':card.sessionId,'data-active':active ? 'true' : undefined,'data-settled':settled ? 'true' : undefined,'aria-selected':active,'aria-current':routeActive ? 'page' : undefined,draggable:sessionDraggable || undefined,onDragStart:sessionDraggable ? (event) => {
+          if (!event.dataTransfer) return;
+          hidePreview({ force:true });
+          event.dataTransfer.effectAllowed = 'copy';
+          event.dataTransfer.setData(SESSION_DRAG_TYPE, card.sessionId);
+          dragPreviewCleanupRef.current?.();
+          dragPreviewCleanupRef.current = createCardDragPreview(event, rowRef.current);
+        } : undefined,onDragEnd:sessionDraggable ? () => {
+          dragPreviewCleanupRef.current?.();
+          dragPreviewCleanupRef.current = null;
+        } : undefined,onMouseMove:onHover,onMouseEnter:showPreview,onMouseLeave:() => hidePreview({ fromPointer:true }),onClick:() => { hidePreview({ force:true }); runtime.changeView({search:''}); runtime.openCard(card); }},
           h(Monogram,{card}),
           h('div',{className:'t3i-search-row-text'},
             h('div',{className:'t3i-search-row-head'},
@@ -4103,7 +4902,7 @@ window.__ModuleLoader__.load({
       return typeof sharedSettledTimestamp === 'function' ? sharedSettledTimestamp(card) : localSettledTimestamp(card);
     }
     const sharedResolveDropVerb = (() => {
-      try { return require('dsh-t3-inbox/model').resolveDropVerb; } catch { return null; }
+      try { return require('dsh-t3-inbox-plus/model').resolveDropVerb; } catch { return null; }
     })();
     function resolveDropVerb(from, to) {
       if (typeof sharedResolveDropVerb === 'function') return sharedResolveDropVerb(from, to);
@@ -4121,10 +4920,10 @@ window.__ModuleLoader__.load({
     function sidebarMarkerId(marker) { return `${SIDEBAR_MARKER_PREFIX}${marker}`; }
     function sidebarListItemId(item) { return item?.kind === 'thread' ? item.key : sidebarMarkerId(item?.marker); }
     const sharedResolveSidebarDropTarget = (() => {
-      try { return require('dsh-t3-inbox/model').resolveSidebarDropTarget; } catch { return null; }
+      try { return require('dsh-t3-inbox-plus/model').resolveSidebarDropTarget; } catch { return null; }
     })();
     const sharedProjectSidebarDrag = (() => {
-      try { return require('dsh-t3-inbox/model').projectSidebarDrag; } catch { return null; }
+      try { return require('dsh-t3-inbox-plus/model').projectSidebarDrag; } catch { return null; }
     })();
     function localSectionAtSidebarSlot(items, index) {
       let section = 'pinned';
@@ -4247,7 +5046,7 @@ window.__ModuleLoader__.load({
       if (hours < 24) return resolveLocalized(t, locale, 'timeHours', { count: hours });
       return resolveLocalized(t, locale, 'timeDays', { count: Math.floor(hours / 24) });
     }
-    const PINNED_ORDER_KEY = 'dsh-t3-inbox:pinned-order';
+    const PINNED_ORDER_KEY = 'dsh-t3-inbox-plus:pinned-order';
     function readPinnedOrder() {
       try { const raw = JSON.parse(localStorage.getItem(PINNED_ORDER_KEY) || 'null'); return Array.isArray(raw) ? raw.filter((id) => typeof id === 'string') : null; } catch { return null; }
     }
@@ -4258,7 +5057,7 @@ window.__ModuleLoader__.load({
         if (typeof id === 'string' && id && !seen.has(id)) { seen.add(id); clean.push(id); }
       }
       try {
-        localStorage.removeItem('dsh-t3-inbox:order');
+        localStorage.removeItem('dsh-t3-inbox-plus:order');
         if (clean.length > 0) localStorage.setItem(PINNED_ORDER_KEY, JSON.stringify(clean));
         else localStorage.removeItem(PINNED_ORDER_KEY);
         return true;
@@ -4488,7 +5287,7 @@ window.__ModuleLoader__.load({
       };
     }
     const sharedResolveAdjacentThreadId = (() => {
-      try { return require('dsh-t3-inbox/model').resolveAdjacentThreadId; } catch { return null; }
+      try { return require('dsh-t3-inbox-plus/model').resolveAdjacentThreadId; } catch { return null; }
     })();
     function resolveAdjacentThreadId(input) {
       if (typeof sharedResolveAdjacentThreadId === 'function') return sharedResolveAdjacentThreadId(input);
@@ -4503,7 +5302,7 @@ window.__ModuleLoader__.load({
       return index < threadIds.length - 1 ? (threadIds[index + 1] ?? null) : null;
     }
     const sharedResolveSidebarSweepKeys = (() => {
-      try { return require('dsh-t3-inbox/model').resolveSidebarSweepKeys; } catch { return null; }
+      try { return require('dsh-t3-inbox-plus/model').resolveSidebarSweepKeys; } catch { return null; }
     })();
     function resolveSidebarSweepKeys(orderedKeys, originKey, targetKey, canApply = () => true) {
       if (typeof sharedResolveSidebarSweepKeys === 'function') return sharedResolveSidebarSweepKeys(orderedKeys, originKey, targetKey, canApply);
@@ -5115,7 +5914,7 @@ window.__ModuleLoader__.load({
             ['footer',t('globalPanelsFooter')],['top',t('globalPanelsTop')],['hidden',t('globalPanelsHidden')],
           ]})));
     }
-    function InboxSettingsSection({ inbox:runtime, t:tProp = null }) {
+    function InboxSettingsSection({ inbox:runtime, t:tProp = null, useRemoteAccess }) {
       const t = typeof tProp === 'function' ? tProp : translateEnFallback;
       const view = useView(runtime);
       const saved = view.remote?.snoozeSettings;
@@ -5123,11 +5922,18 @@ window.__ModuleLoader__.load({
       const workingShelfEnabled = view.workingShelfEnabled !== false;
       const appearanceHeadingId = React.useId();
       const behaviorHeadingId = React.useId();
+      const workspacesHeadingId = React.useId();
       const snoozePanelId = React.useId();
       const workingShelfId = React.useId();
       const timeFormatId = React.useId();
       const [showShortcuts,setShowShortcuts] = React.useState(false);
       const [editingKey,setEditingKey] = React.useState(null);
+      const [projectAction,setProjectAction] = React.useState(null);
+      const workspacesSnapshot = useWorkspaceSource(runtime.workspacesSource);
+      const workspaceItems = useWorkspaceFolders(runtime, workspacesSnapshot?.items ?? []);
+      React.useEffect(() => {
+        if (view.mode !== 'inbox') setProjectAction(null);
+      },[view.mode]);
       React.useLayoutEffect(() => {
         if (!view.editSnoozeShortcuts) return;
         setShowShortcuts(true);
@@ -5190,7 +5996,7 @@ window.__ModuleLoader__.load({
       const differentDefaults = JSON.stringify(ids(options)) !== JSON.stringify(ids(defaultSnoozeOptions));
       const header = h('header',{className:'t3i-settings-head'},
         h('h2',{className:'t3i-settings-title'},t('inbox')),
-        h('p',{className:'t3i-settings-subtitle'},'dsh-t3-inbox'));
+        h('p',{className:'t3i-settings-subtitle'},'dsh-t3-inbox-plus'));
       const viewSetting = h(SidebarViewSetting,{mode:view.mode,runtime,t});
       if (view.mode !== 'inbox') return h('div',{className:'t3i-settings'},header,viewSetting);
       return h('div',{className:'t3i-settings'},
@@ -5246,7 +6052,90 @@ window.__ModuleLoader__.load({
           h(InboxSettingRow,{id:timeFormatId,label:t('timeFormatLabel'),description:t('timeFormatDesc')},
             h(SettingsChoice,{id:timeFormatId,label:t('timeFormatLabel'),value:timeFormat,onChange:runtime.setTimeFormat,options:[
               ['locale',t('timeFormatLocale')],['12-hour',t('timeFormat12')],['24-hour',t('timeFormat24')],
-            ]}))));
+            ]}))),
+        (() => {
+          const archivedSet = new Set(workspacesSnapshot?.archivedSessionIds ?? []);
+          const readyCards = view.remote?.phase === 'ready' && Array.isArray(view.remote?.cards) ? view.remote.cards : null;
+          const cardCountByWorkspace = new Map();
+          if (readyCards) {
+            for (const card of readyCards) {
+              if (!card?.workspaceId || isSomaPaSession(card) || archivedSet.has(card.sessionId)) continue;
+              cardCountByWorkspace.set(card.workspaceId, (cardCountByWorkspace.get(card.workspaceId) ?? 0) + 1);
+            }
+          }
+          const workspaceThreadCount = (workspace) => (
+            readyCards
+              ? (cardCountByWorkspace.get(workspace.workspaceId) ?? 0)
+              : (workspace.sessionIds ?? []).filter((id) => !archivedSet.has(id)).length
+          );
+          return h('section',{className:'t3i-settings-group','aria-labelledby':workspacesHeadingId},
+            h('h3',{id:workspacesHeadingId,className:'t3i-settings-group-title'},t('settingsWorkspacesSection')),
+            h(InboxSettingRow,{label:t('settingsWorkspacesLabel'),description:t('settingsWorkspacesDesc'),expanded:true},
+              h('button',{type:'button',className:'t3i-setting-control',onClick:(event) => openAddProject(runtime, setProjectAction, event.currentTarget)},t('addProject'))),
+            h('div',{className:'t3i-settings-subpanel t3i-settings-projects'},
+              workspaceItems.length === 0
+                ? h('div',{className:'t3i-settings-projects-empty',role:'status'},t('noProjectsYet'))
+                : workspaceItems.map((workspace) => {
+                    const displayTitle = workspaceDisplayName(workspace);
+                    const folders = workspaceFolderInfo(workspace, t, runtime.locale());
+                    const count = workspaceThreadCount(workspace);
+                    const countLabel = resolveLocalized(t, runtime.locale(), count === 1 ? 'workspaceThreadsOne' : 'workspaceThreadsOther', { count });
+                    const edit = workspaceEditAction(runtime, t, workspace, displayTitle, setProjectAction);
+                    const canDelete = Boolean(runtime.canDeleteProject?.(workspace.workspaceId));
+                    return h('div',{key:workspace.workspaceId,className:'t3i-settings-project-item','data-workspace-id':workspace.workspaceId},
+                      h(Monogram,{card:{workspaceTitle:workspace.title,cwd:workspace.path}}),
+                      h('div',{className:'t3i-settings-project-main'},
+                        h('div',{className:'t3i-settings-project-head'},
+                          h('span',{className:'t3i-settings-project-name'},displayTitle),
+                          h('span',{className:'t3i-settings-project-count'},countLabel)),
+                        workspace.path ? h('span',{className:'t3i-settings-project-path',title:folders.title},
+                          folders.countLabel ? `${folders.countLabel} · ${workspace.path}` : workspace.path) : null),
+                      (edit || canDelete) ? h('div',{className:'t3i-settings-project-actions'},
+                        edit ? h('button',{
+                          type:'button',
+                          className:'t3i-setting-subcontrol',
+                          'aria-label':edit.ariaLabel,
+                          title:edit.title,
+                          onClick:(event) => edit.open(event.currentTarget),
+                        },edit.label) : null,
+                        canDelete ? h('button',{
+                          type:'button',
+                          className:'t3i-setting-subcontrol t3i-setting-danger',
+                          'aria-label':resolveLocalized(t, runtime.locale(), 'deleteProjectAria', { name: displayTitle }),
+                          onClick:(event) => {
+                            setProjectAction({ action:'delete', workspaceId:workspace.workspaceId, displayTitle, storedTitle:workspace.title ?? '', path:workspace.path ?? '', returnFocusEl:event.currentTarget });
+                          },
+                        },t('removeOption')) : null) : null);
+                  })));
+        })(),
+        projectAction?.action === 'add' ? h(ProjectAddModal,{
+          runtime, workspaces:workspaceItems, returnFocusEl:projectAction.returnFocusEl,
+          setProjectAction, t, useRemoteAccess,
+        }) : null,
+        projectAction?.action === 'delete' ? h(ProjectDeleteModal,{
+          key:`settings-delete:${projectAction.workspaceId}`,
+          target:projectAction,
+          workspaces:workspaceItems,
+          locale:runtime.locale(),
+          returnFocusEl:projectAction.returnFocusEl ?? null,
+          t,
+          onCancel:() => setProjectAction(null),
+          onConfirm:async (workspaceId) => {
+            await runtime.deleteProject(workspaceId);
+          },
+        }) : null,
+        projectAction?.action === 'rename' ? h(ProjectRenameModal,{
+          key:`settings-rename:${projectAction.workspaceId}`,
+          target:projectAction,
+          workspaces:workspaceItems,
+          locale:runtime.locale(),
+          returnFocusEl:projectAction.returnFocusEl ?? null,
+          t,
+          onCancel:() => setProjectAction(null),
+          onConfirm:async (workspaceId, title) => {
+            await runtime.renameProject(workspaceId, title);
+          },
+        }) : null);
     }
     function weekStartsOnForLocale(locale) {
       try {
@@ -5508,6 +6397,621 @@ window.__ModuleLoader__.load({
       return content;
     }
 
+    function BatchArchiveModal({ cards = [], filtered = false, pendingActions = {}, locale = 'en', returnFocusEl = null, onConfirm, onCancel, t }) {
+      const idPrefix = React.useId();
+      const nowMinute = useNowMinute();
+      const isCardEligible = (card) => Boolean(card && !card.archived && !(card.running && !card.needsYou) && !pendingActions?.[card.sessionId]);
+      const eligibleCards = cards.filter(isCardEligible);
+      const [selectedIds,setSelectedIds] = React.useState(() => new Set(eligibleCards.map((card) => card.sessionId)));
+      const [submitting,setSubmitting] = React.useState(false);
+      const dialogRef = React.useRef(null);
+      const selectAllRef = React.useRef(null);
+      const previousFocusRef = React.useRef(null);
+      const mountedRef = React.useRef(true);
+      const submittingRef = React.useRef(false);
+      submittingRef.current = submitting;
+      const onCancelRef = React.useRef(onCancel);
+      onCancelRef.current = onCancel;
+      const returnFocusRef = React.useRef(returnFocusEl);
+      returnFocusRef.current = returnFocusEl;
+      React.useEffect(() => () => { mountedRef.current = false; },[]);
+      const closeDialog = React.useCallback((restoreFocus = true) => {
+        if (submittingRef.current) return;
+        const previous = previousFocusRef.current;
+        onCancelRef.current?.();
+        if (restoreFocus && previous?.isConnected) {
+          queueMicrotask(() => { previous.focus?.({ preventScroll:true }); });
+        }
+      },[]);
+      const selectedCards = eligibleCards.filter((card) => selectedIds.has(card.sessionId));
+      const eligibleCount = eligibleCards.length;
+      const selectedCount = selectedCards.length;
+      const allSelected = eligibleCount > 0 && selectedCount === eligibleCount;
+      const someSelected = selectedCount > 0 && selectedCount < eligibleCount;
+      React.useEffect(() => {
+        if (selectAllRef.current) selectAllRef.current.indeterminate = someSelected;
+      },[someSelected]);
+      React.useEffect(() => {
+        const active = returnFocusRef.current ?? (typeof document !== 'undefined' ? document.activeElement : null);
+        previousFocusRef.current = active && typeof active.focus === 'function' && active !== document.body ? active : null;
+        const firstFocus = dialogRef.current?.querySelector('.t3i-archive-toolbar input:not(:disabled), .t3i-modal-footer button:not(:disabled), .t3i-modal-close');
+        firstFocus?.focus?.({ preventScroll:true });
+        const onKey = (event) => {
+          if (event.key === 'Tab') {
+            const container = dialogRef.current;
+            if (!container) return;
+            const raw = [...container.querySelectorAll('a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])')];
+            const list = raw.filter((el) => el.getAttribute('tabindex') !== '-1' && !el.closest('[inert],[aria-hidden="true"]'));
+            event.preventDefault();
+            event.stopPropagation();
+            if (!list.length) return;
+            const cur = typeof document !== 'undefined' ? document.activeElement : null;
+            const first = list[0];
+            const last = list[list.length - 1];
+            const idx = list.indexOf(cur);
+            if (idx === -1) (event.shiftKey ? last : first).focus?.({ preventScroll:true });
+            else if (event.shiftKey && idx === 0) last.focus?.({ preventScroll:true });
+            else if (!event.shiftKey && idx === list.length - 1) first.focus?.({ preventScroll:true });
+            else list[event.shiftKey ? idx - 1 : idx + 1]?.focus?.({ preventScroll:true });
+            return;
+          }
+          if (event.key !== 'Escape') return;
+          event.preventDefault();
+          event.stopPropagation();
+          closeDialog(true);
+        };
+        window.addEventListener('keydown', onKey, true);
+        return () => window.removeEventListener('keydown', onKey, true);
+      },[closeDialog]);
+      const toggleAll = () => {
+        if (submitting || eligibleCount === 0) return;
+        setSelectedIds(allSelected ? new Set() : new Set(eligibleCards.map((card) => card.sessionId)));
+      };
+      const toggleOne = (sessionId) => {
+        if (submitting) return;
+        setSelectedIds((prev) => {
+          const next = new Set(prev);
+          if (next.has(sessionId)) next.delete(sessionId);
+          else next.add(sessionId);
+          return next;
+        });
+      };
+      const handleSubmit = async (event) => {
+        event.preventDefault();
+        if (submitting || selectedCards.length === 0) return;
+        setSubmitting(true);
+        submittingRef.current = true;
+        try {
+          await onConfirm?.(selectedCards);
+        } finally {
+          submittingRef.current = false;
+          if (mountedRef.current) setSubmitting(false);
+        }
+        const previous = previousFocusRef.current;
+        onCancelRef.current?.();
+        if (previous?.isConnected) {
+          queueMicrotask(() => { previous.focus?.({ preventScroll:true }); });
+        }
+      };
+      const tr = (key, params) => resolveLocalized(t, locale, key, params);
+      const confirmLabel = submitting
+        ? tr('archiveSettledSubmitting')
+        : selectedCount > 0 ? tr('archiveSettledConfirm', { count: selectedCount }) : tr('archiveSettledConfirmZero');
+      const content = h('div',{className:'t3i-modal-backdrop',role:'presentation',onMouseDown:(event) => { if (event.target === event.currentTarget) closeDialog(true); }},
+        h('div',{ref:dialogRef,className:'t3i-modal t3i-archive-modal',role:'dialog','aria-modal':'true','aria-label':tr('archiveSettledTitle'),'data-shortcut-modal':'t3i-batch-archive'},
+          h('form',{style:{display:'flex',minHeight:0,flex:'1',flexDirection:'column'},onSubmit:(event) => { void handleSubmit(event); }},
+            h('div',{className:'t3i-modal-header'},
+              h('h3',{className:'t3i-modal-title'},tr('archiveSettledTitle')),
+              h('p',{className:'t3i-modal-help'},tr(filtered ? 'archiveSettledHelpFiltered' : 'archiveSettledHelp')),
+              h('button',{type:'button',className:'t3i-modal-close','aria-label':tr('close'),title:tr('close'),disabled:submitting,onClick:() => closeDialog(true)},h(Icon,{name:'close',size:16}))),
+            cards.length > 0 ? h('div',{className:'t3i-archive-toolbar'},
+              h('label',{className:'t3i-archive-select-all','data-disabled':(submitting || eligibleCount === 0) ? 'true' : undefined,htmlFor:`${idPrefix}-all`},
+                h('input',{ref:selectAllRef,id:`${idPrefix}-all`,type:'checkbox',className:'t3i-archive-checkbox',checked:allSelected,disabled:submitting || eligibleCount === 0,onChange:toggleAll}),
+                h('span',null,tr(allSelected ? 'archiveSettledDeselectAll' : 'archiveSettledSelectAll'))),
+              h('span',{className:'t3i-archive-count'},tr('archiveSettledSelected', { selected: selectedCount, total: eligibleCount }))) : null,
+            cards.length > 0
+              ? h('div',{className:'t3i-archive-list',role:'group','aria-label':tr('archiveSettledTitle')},
+                  cards.map((card) => {
+                    const eligible = isCardEligible(card);
+                    const checked = eligible && selectedIds.has(card.sessionId);
+                    const ws = workspaceInfo(card);
+                    const time = relativeTime(cardSettledAt(card), nowMinute * 60000, locale, t);
+                    const inputId = `${idPrefix}-item-${card.sessionId}`;
+                    return h('label',{key:card.sessionId,htmlFor:inputId,className:'t3i-archive-item','data-session-id':card.sessionId,'data-checked':String(checked),'data-disabled':(submitting || !eligible) ? 'true' : undefined},
+                      h('input',{id:inputId,type:'checkbox',className:'t3i-archive-checkbox',checked,disabled:submitting || !eligible,onChange:() => toggleOne(card.sessionId)}),
+                      h(Monogram,{card}),
+                      h('span',{className:'t3i-archive-item-main'},
+                        h('span',{className:'t3i-archive-item-title',title:card.title},card.title),
+                        ws.name ? h('span',{className:'t3i-archive-item-meta'},
+                          h('span',{className:'t3i-archive-item-ws'},ws.name),
+                          card.branch ? h('span',{className:'t3i-archive-item-ws'},`· ${card.branch}`) : null) : null),
+                      time ? h('span',{className:'t3i-archive-item-time'},time) : null);
+                  }))
+              : h('div',{className:'t3i-archive-empty',role:'status'},
+                  h(Icon,{name:'archive',size:22}),
+                  h('span',null,tr('archiveSettledEmpty'))),
+            h('div',{className:'t3i-modal-footer'},
+              h('button',{type:'button',className:'t3i-modal-btn',disabled:submitting,onClick:() => closeDialog(true)},tr('customSnoozeCancel')),
+              h('button',{type:'submit',className:'t3i-modal-btn','data-primary':'true',disabled:submitting || selectedCount === 0},confirmLabel)))));
+      if (typeof document !== 'undefined' && document.body) {
+        return require('react-dom').createPortal(content, document.body);
+      }
+      return content;
+    }
+
+    function workspaceEditAction(runtime, t, workspace, displayTitle, setProjectAction) {
+      const { workspaceId } = workspace;
+      if (!runtime.canRenameProject?.(workspaceId)) return null;
+      const native = typeof runtime.editProject === 'function';
+      const ariaLabel = resolveLocalized(t, runtime.locale(), native ? 'editProjectAria' : 'renameProjectAria', { name: displayTitle });
+      return {
+        label: t(native ? 'editOption' : 'renameWorkspaceShort'),
+        ariaLabel,
+        title: native ? ariaLabel : t('renameWorkspace'),
+        open(returnFocusEl) {
+          if (native) return runtime.editProject(workspaceId);
+          setProjectAction({ action:'rename', workspaceId, displayTitle, storedTitle:workspace.title ?? '', path:workspace.path ?? '', returnFocusEl });
+        },
+      };
+    }
+
+    function workspaceDisplayName(workspace) {
+      return (workspace?.title || '').trim()
+        || (workspace?.path ? workspace.path.split(/[\\/]/).filter(Boolean).pop() : '')
+        || workspace?.workspaceId
+        || '';
+    }
+    function distinguishingPathSuffixes(workspaces) {
+      const rows = (workspaces ?? []).map((workspace) => ({
+        id: workspace.workspaceId,
+        title: workspaceDisplayName(workspace),
+        parts: String(workspace.path ?? '').split(/([\\/])/),
+      }));
+      const suffixOf = (parts, count) => parts.slice(-(2 * count - 1)).join('');
+      const suffixes = new Map();
+      for (const row of rows) {
+        if (!row.parts.length || (row.parts.length === 1 && row.parts[0] === '')) continue;
+        const peers = rows.filter((other) => other !== row && other.title === row.title);
+        if (peers.length === 0) continue;
+        let count = 1;
+        while (
+          2 * count - 1 < row.parts.length
+          && (suffixOf(row.parts, count) === '' || peers.some((peer) => suffixOf(peer.parts, count) === suffixOf(row.parts, count)))
+        ) {
+          count += 1;
+        }
+        const text = suffixOf(row.parts, count);
+        if (text) suffixes.set(row.id, text);
+      }
+      return suffixes;
+    }
+    function useWorkspaceSource(source) {
+      const subscribe = React.useCallback((notify) => source?.subscribe?.(notify) ?? (() => {}), [source]);
+      const snapshot = () => source?.getSnapshot?.() ?? null;
+      return React.useSyncExternalStore(subscribe, snapshot, snapshot);
+    }
+
+    function useWorkspaceFolders(runtime, items) {
+      // Folder changes arrive separately, sometimes before the main path in the workspace list.
+      const environments = useWorkspaceSource(runtime.environmentsSource);
+      return React.useMemo(() => {
+        if (!environments?.length) return items;
+        const byId = new Map(environments.map((env) => [env.environmentId, env.resources]));
+        return items.map((workspace) => {
+          const paths = byId.get(workspace.defaultEnvironmentId)
+            ?.filter((resource) => resource.kind === 'dir' && resource.path)
+            .map((resource) => resource.path);
+          return paths?.length ? { ...workspace, path:paths[0], folderPaths:paths } : workspace;
+        });
+      }, [items, environments]);
+    }
+
+    function workspaceFolderInfo(workspace, t, locale) {
+      const paths = workspace.folderPaths;
+      return {
+        title: paths?.join('\n') || workspace.path || workspaceDisplayName(workspace),
+        countLabel: paths?.length > 1 ? resolveLocalized(t, locale, 'workspaceFolderCount', { count:paths.length }) : '',
+      };
+    }
+
+    function projectOptionLabel(displayTitle, suffix, folders, matchedPath = null) {
+      return h(React.Fragment,null,
+        h('span',{className:'t3i-project-option-label'},displayTitle,
+          matchedPath ? h('span',{className:'t3i-project-path-suffix t3i-project-match-path'},h('bdi',null,matchedPath)) :
+          suffix ? h('span',{className:'t3i-project-path-suffix'},` ${suffix}`) : null),
+        folders.countLabel ? h('span',{className:'t3i-project-folder-count'},folders.countLabel) : null);
+    }
+
+    function listenProjectKeys(dialogRef, closeDialog) {
+      const onKey = (event) => {
+        if (event.isComposing || event.keyCode === 229) return;
+        if (event.key === 'Tab') {
+          const container = dialogRef.current;
+          if (!container) return;
+          const raw = [...container.querySelectorAll('a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]')];
+          // A promoted row is a starting point for Tab, never an extra stop in the loop.
+          const list = raw.filter((el) => (el.tabIndex >= 0 || el === document.activeElement) && !el.closest('[inert],[aria-hidden="true"]'));
+          event.preventDefault();
+          event.stopPropagation();
+          if (!list.length) return;
+          const cur = list.indexOf(document.activeElement);
+          const next = cur < 0 ? (event.shiftKey ? list.length - 1 : 0)
+            : (cur + (event.shiftKey ? -1 : 1) + list.length) % list.length;
+          list[next].focus();
+          return;
+        }
+        if (event.key !== 'Escape') return;
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation?.();
+        closeDialog(true);
+      };
+      window.addEventListener('keydown', onKey, true);
+      return () => window.removeEventListener('keydown', onKey, true);
+    }
+
+    function openAddProject(runtime, setProjectAction, returnFocusEl) {
+      if (!runtime.projectFolders) return void runtime.addProject();
+      setProjectAction({ action:'add', returnFocusEl });
+    }
+
+    function folderKey(path) {
+      const windows = /^(?:[a-z]:[\\/]|[\\/]{2})/i.test(path);
+      const key = windows ? path.replace(/\\/g, '/').toLowerCase() : path;
+      return key.replace(/\/+$/, '') || '/';
+    }
+
+    function projectFolderName(path) {
+      if (!path || /^(?:[a-z]:)?[\\/]+$/i.test(path)) return path;
+      return workspaceDisplayName({path});
+    }
+
+    function ProjectFolderRow({ path, main, busy, makeMain, remove, t }) {
+      const name = projectFolderName(path);
+      const parent = path.slice(0, path.lastIndexOf(name));
+      const removeLabel = t('removeOption') + ' ' + path;
+      return h('li',{className:'t3i-project-folder-row',tabIndex:main ? -1 : undefined},
+        h(Icon,{name:'folder',size:16}),
+        h('bdi',{className:'t3i-project-directory',dir:'ltr',title:path},
+          parent ? h('span',{className:'t3i-project-parent'},parent) : null,
+          h('span',{className:'t3i-project-leaf'},name)),
+        main ? h('span',{className:'t3i-project-main-tag'},t('mainFolder'))
+          : makeMain ? h('button',{type:'button',className:'t3i-project-make-main',disabled:busy,
+            'aria-label':t('projectMakeMain') + ' ' + path,onClick:() => makeMain(path)},t('projectMakeMain')) : null,
+        remove ? h('button',{type:'button',className:'t3i-project-remove',disabled:busy,
+          'aria-label':removeLabel,title:removeLabel,onClick:() => remove(path)},h(Icon,{name:'close',size:14})) : null);
+    }
+
+    function ProjectAddModal({ runtime, workspaces, returnFocusEl, fallbackFocusRef, setProjectAction, t, useRemoteAccess = () => true }) {
+      const canCreate = useRemoteAccess('workspace/create');
+      const canUpdate = useRemoteAccess('workspace/updateEnvironment');
+      const canEdit = (workspace) => runtime.editProject && runtime.canRenameProject(workspace.workspaceId);
+      const editable = canUpdate ? workspaces.filter(canEdit) : [];
+      const [existing, setExisting] = React.useState(!canCreate);
+      const [paths, setPaths] = React.useState([]);
+      const [name, setName] = React.useState('');
+      const [error, setError] = React.useState(null);
+      const [outcome, setOutcome] = React.useState(null);
+      const [operation, setOperation] = React.useState(null);
+      const busy = operation !== null;
+      const pending = React.useRef(false);
+      const composing = React.useRef(false);
+      const dialogRef = React.useRef(null);
+      const addRef = React.useRef(null);
+      const listRef = React.useRef(null);
+      const focusMain = React.useRef(false);
+      const helpId = React.useId();
+      const foldersId = React.useId();
+      const created = outcome?.created === true;
+      const showExisting = !outcome && (existing || !canCreate) && editable.length > 0;
+      const canPick = canCreate && !outcome && (canUpdate || !paths.length);
+      const canSave = canCreate && !outcome && paths.length > 0 && (canUpdate || paths.length === 1);
+      const close = React.useCallback((restore = true) => {
+        if (pending.current) return;
+        setProjectAction(null);
+        if (restore) queueMicrotask(() => {
+          const target = returnFocusEl?.isConnected ? returnFocusEl : fallbackFocusRef?.current;
+          target?.focus({ preventScroll:true });
+        });
+      }, [returnFocusEl, fallbackFocusRef, setProjectAction]);
+      React.useEffect(() => listenProjectKeys(dialogRef, close), [close]);
+      React.useLayoutEffect(() => {
+        const dialog = dialogRef.current;
+        if (focusMain.current) {
+          focusMain.current = false;
+          listRef.current?.firstElementChild?.focus();
+        }
+        if (busy || !dialog || (dialog.contains(document.activeElement) && !document.activeElement.disabled)) return;
+        const first = addRef.current && !addRef.current.disabled ? addRef.current
+          : dialog.querySelector('.t3i-project-choice, .t3i-modal-footer button:not(:disabled)');
+        first?.focus();
+      }, [busy, showExisting, canPick, outcome, paths[0]]);
+      React.useLayoutEffect(() => {
+        if (listRef.current && !showExisting) listRef.current.scrollTop = listRef.current.scrollHeight;
+      }, [paths.length, showExisting]);
+      const edit = (workspace) => {
+        if (pending.current) return;
+        if (!canEdit(workspace)) return setError('errEditWorkspaceDenied');
+        close(false);
+        runtime.editProject(workspace.workspaceId);
+      };
+      const pick = async () => {
+        if (pending.current || !canPick) return;
+        pending.current = true;
+        setOperation('pick');
+        setError(null);
+        try {
+          const path = await runtime.projectFolders.pick();
+          if (!path || !dialogRef.current) return;
+          const key = folderKey(path);
+          if (paths.some((entry) => folderKey(entry) === key)) return setError('duplicateFolder');
+          setPaths([...paths, path]);
+        } catch {
+          setError('errActionGeneric');
+        } finally {
+          pending.current = false;
+          setOperation(null);
+        }
+      };
+      const save = async () => {
+        if (pending.current || !canSave) return;
+        pending.current = true;
+        setOperation('create');
+        setError(null);
+        try {
+          const result = await runtime.projectFolders.create(paths, name);
+          if (!dialogRef.current) return;
+          if (result) setOutcome(result);
+          else { pending.current = false; close(); }
+        } catch (reason) {
+          setError(reason?.code === 'workspace/invalid-path' ? 'invalidProjectFolder' : 'errAddProjectTitle');
+        } finally {
+          pending.current = false;
+          setOperation(null);
+        }
+      };
+      const remove = (path) => {
+        setPaths(paths.filter((entry) => entry !== path));
+        setOutcome(null);
+        setError(null);
+        addRef.current?.focus();
+      };
+      const makeMain = (path) => {
+        focusMain.current = true;
+        setPaths([path, ...paths.filter((entry) => entry !== path)]);
+        setOutcome(null);
+        setError(null);
+        if (listRef.current) listRef.current.scrollTop = 0;
+      };
+      const modeButton = (value, label) => h('button',{
+        type:'button',className:'t3i-mode-chip','aria-pressed':showExisting === value,'data-active':String(showExisting === value),
+        disabled:busy,onClick:() => { setExisting(value); setError(null); setOutcome(null); },
+      },t(label));
+      const help = showExisting ? 'chooseExistingProject' : !canCreate ? 'addProjectUnavailable'
+        : !canUpdate ? 'projectFoldersDenied' : 'projectFolderHint';
+      const content = h('div',{className:'t3i-modal-backdrop t3i-project-add-backdrop',role:'presentation',onMouseDown:(event) => { if (event.target === event.currentTarget) close(); }},
+        h('div',{ref:dialogRef,className:'t3i-modal t3i-project-modal t3i-project-add-modal',role:'dialog',
+          'aria-modal':true,'aria-label':t('addProject'),'aria-describedby':helpId,'aria-busy':busy,'data-shortcut-modal':'t3i-project-add'},
+          h('div',{className:'t3i-modal-header'},
+            h('h3',{className:'t3i-modal-title'},t('addProject')),
+            h('button',{type:'button',className:'t3i-modal-close','aria-label':t('close'),disabled:busy,onClick:() => close()},h(Icon,{name:'close',size:16}))),
+          h('div',{className:'t3i-modal-panel'},
+            canCreate && editable.length && !created ? h('div',{className:'t3i-custom-modes',role:'group','aria-label':t('addProject')},
+              modeButton(false,'newProject'),modeButton(true,'existingProject')) : null,
+            showExisting ? h('p',{className:'t3i-modal-help',id:helpId},t(help)) : null,
+            showExisting ? h('div',{className:'t3i-project-choices t3i-project-folders'},editable.map((workspace) =>
+              h('button',{type:'button',className:'t3i-settings-project-item t3i-project-choice',key:workspace.workspaceId,title:workspace.path,onClick:() => edit(workspace)},
+                h(Icon,{name:'folder',size:16}),
+                h('span',{className:'t3i-settings-project-main'},
+                  h('span',{className:'t3i-settings-project-name'},workspaceDisplayName(workspace)),
+                  h('bdi',{className:'t3i-settings-project-path'},workspace.path)),
+                h(Icon,{name:'chevronRight',size:16})))) : h(React.Fragment,null,
+              canCreate && runtime.projectFolders.canName ? h('label',{className:'t3i-project-field'},
+                h('span',{className:'t3i-project-field-label'},t('projectNameLabel')),
+                h('input',{type:'text',className:'t3i-project-name',autoFocus:true,autoComplete:'off',value:name,
+                  placeholder:projectFolderName(paths[0]) || t('projectNameDefault'),
+                  disabled:busy,readOnly:created,
+                  onChange:(event) => setName(event.target.value),
+                  onCompositionStart:() => { composing.current = true; },
+                  onCompositionEnd:() => { composing.current = false; },
+                  onKeyDown:(event) => {
+                    if (event.key !== 'Enter' || composing.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
+                    event.preventDefault();
+                    event.stopPropagation();
+                    if (!paths.length) void pick();
+                    else void save();
+                  },
+                })) : null,
+              h('div',{className:'t3i-project-field'},
+                h('span',{className:'t3i-project-field-label',id:foldersId},t('projectFoldersLabel')),
+                h('div',{className:'t3i-project-folders'},
+                  h('ol',{className:'t3i-project-choices',ref:listRef,'aria-labelledby':foldersId,'aria-live':'polite'},
+                    paths.map((path,index) => h(ProjectFolderRow,{key:path,path,main:index === 0,busy,t,
+                      makeMain:!created && canUpdate && canCreate ? makeMain : null,remove:created ? null : remove,
+                    }))),
+                  created ? null : h('button',{type:'button',className:'t3i-project-folder-add',ref:addRef,disabled:busy || !canPick,onClick:pick},
+                    h(Icon,{name:'plus',size:16}),t('addFolder'))),
+                created ? null : h('p',{className:'t3i-modal-help',id:helpId},t(help)))),
+            error || outcome ? h('p',{className:'t3i-custom-snooze-error',role:'alert',id:created ? helpId : undefined},t(error || outcome.error)) : null),
+          h('div',{className:'t3i-modal-footer'},
+            h('button',{type:'button',className:'t3i-modal-btn',disabled:busy,onClick:() => close()},t(created ? 'close' : 'customSnoozeCancel')),
+            outcome && canEdit(outcome.workspace) ? h('button',{type:'button',className:'t3i-modal-btn','data-primary':'true',onClick:() => edit(outcome.workspace)},t('editProject'))
+              : !showExisting && !created ? h('button',{type:'button',className:'t3i-modal-btn','data-primary':'true',disabled:busy || !canSave,onClick:save},t(operation === 'create' ? 'creatingProject' : 'createProject')) : null)));
+      return require('react-dom').createPortal(content, document.body);
+    }
+
+    function ProjectDeleteModal({ target, workspaces = [], locale = 'en', returnFocusEl = null, onConfirm, onCancel, t }) {
+      const [deleting, setDeleting] = React.useState(false);
+      const [committedId, setCommittedId] = React.useState(null);
+      const [error, setError] = React.useState(null);
+      const dialogRef = React.useRef(null);
+      const previousFocusRef = React.useRef(null);
+      const mountedRef = React.useRef(true);
+      const deletingRef = React.useRef(false);
+      deletingRef.current = deleting;
+      const onCancelRef = React.useRef(onCancel);
+      onCancelRef.current = onCancel;
+      const returnFocusRef = React.useRef(returnFocusEl);
+      returnFocusRef.current = returnFocusEl;
+      React.useEffect(() => () => { mountedRef.current = false; }, []);
+      const finishClose = React.useCallback((restoreFocus = true) => {
+        const previous = previousFocusRef.current;
+        onCancelRef.current?.();
+        if (restoreFocus && previous?.isConnected) {
+          queueMicrotask(() => { previous.focus?.({ preventScroll:true }); });
+        }
+      }, []);
+      const closeDialog = React.useCallback((restoreFocus = true) => {
+        if (deletingRef.current) return;
+        finishClose(restoreFocus);
+      }, [finishClose]);
+      React.useEffect(() => {
+        if (!committedId) return;
+        if (workspaces.some((workspace) => workspace.workspaceId === committedId)) return;
+        deletingRef.current = false;
+        setDeleting(false);
+        setCommittedId(null);
+        finishClose(true);
+      }, [committedId, workspaces, finishClose]);
+      React.useEffect(() => {
+        const active = returnFocusRef.current ?? (typeof document !== 'undefined' ? document.activeElement : null);
+        previousFocusRef.current = active && typeof active.focus === 'function' && active !== document.body ? active : null;
+        const firstFocus = dialogRef.current?.querySelector('.t3i-modal-footer button:not(:disabled), .t3i-modal-close');
+        firstFocus?.focus?.({ preventScroll:true });
+        return listenProjectKeys(dialogRef, closeDialog);
+      }, [closeDialog]);
+      const handleConfirm = async () => {
+        if (deletingRef.current || !target?.workspaceId) return;
+        deletingRef.current = true;
+        setDeleting(true);
+        setCommittedId(null);
+        setError(null);
+        try {
+          await onConfirm?.(target.workspaceId);
+          if (mountedRef.current) setCommittedId(target.workspaceId);
+        } catch (reason) {
+          deletingRef.current = false;
+          if (mountedRef.current) {
+            setDeleting(false);
+            setError(reason instanceof Error ? reason.message : String(reason));
+          }
+        }
+      };
+      const tr = (key, params) => resolveLocalized(t, locale, key, params);
+      const content = h('div',{className:'t3i-modal-backdrop',role:'presentation',onMouseDown:(event) => { if (event.target === event.currentTarget) closeDialog(true); }},
+        h('div',{ref:dialogRef,className:'t3i-modal t3i-project-modal t3i-project-delete-modal',role:'dialog','aria-modal':'true','aria-label':tr('deleteWorkspace'),'data-shortcut-modal':'t3i-project-delete'},
+          h('div',{className:'t3i-modal-header'},
+            h('h3',{className:'t3i-modal-title'},tr('deleteWorkspace')),
+            h('p',{className:'t3i-modal-help'},tr('deleteWorkspaceDesc', { name: target.displayTitle })),
+            h('button',{type:'button',className:'t3i-modal-close','aria-label':tr('close'),title:tr('close'),disabled:deleting,onClick:() => closeDialog(true)},h(Icon,{name:'close',size:16}))),
+          (target.path || deleting || error) ? h('div',{className:'t3i-modal-panel'},
+            target.path ? h('div',{className:'t3i-project-modal-path',title:target.path},target.path) : null,
+            deleting ? h('div',{className:'t3i-project-modal-status',role:'status'},tr('deleteWorkspacePending')) : null,
+            error ? h('p',{className:'t3i-custom-snooze-error',role:'alert'},error) : null) : null,
+          h('div',{className:'t3i-modal-footer'},
+            h('button',{type:'button',className:'t3i-modal-btn',disabled:deleting,onClick:() => closeDialog(true)},tr('customSnoozeCancel')),
+            h('button',{type:'button',className:'t3i-modal-btn','data-danger':'true',disabled:deleting,onClick:() => { void handleConfirm(); }},tr('deleteWorkspace')))));
+      if (typeof document !== 'undefined' && document.body) {
+        return require('react-dom').createPortal(content, document.body);
+      }
+      return content;
+    }
+
+    function ProjectRenameModal({ target, workspaces = [], locale = 'en', returnFocusEl = null, onConfirm, onCancel, t }) {
+      const [draft, setDraft] = React.useState(() => target.displayTitle ?? '');
+      const [renaming, setRenaming] = React.useState(false);
+      const [error, setError] = React.useState(null);
+      const dialogRef = React.useRef(null);
+      const inputRef = React.useRef(null);
+      const composingRef = React.useRef(false);
+      const previousFocusRef = React.useRef(null);
+      const mountedRef = React.useRef(true);
+      const renamingRef = React.useRef(false);
+      renamingRef.current = renaming;
+      const onCancelRef = React.useRef(onCancel);
+      onCancelRef.current = onCancel;
+      const returnFocusRef = React.useRef(returnFocusEl);
+      returnFocusRef.current = returnFocusEl;
+      React.useEffect(() => () => { mountedRef.current = false; }, []);
+      const trimmed = draft.trim();
+      const duplicate = trimmed !== '' && workspaces.some((workspace) => workspace.workspaceId !== target.workspaceId && workspace.title === trimmed);
+      const blocked = renaming || trimmed === '' || trimmed === (target.storedTitle ?? '') || duplicate;
+      const closeDialog = React.useCallback((restoreFocus = true) => {
+        if (renamingRef.current) return;
+        const previous = previousFocusRef.current;
+        onCancelRef.current?.();
+        if (restoreFocus && previous?.isConnected) {
+          queueMicrotask(() => { previous.focus?.({ preventScroll:true }); });
+        }
+      }, []);
+      React.useEffect(() => {
+        const active = returnFocusRef.current ?? (typeof document !== 'undefined' ? document.activeElement : null);
+        previousFocusRef.current = active && typeof active.focus === 'function' && active !== document.body ? active : null;
+        inputRef.current?.focus?.({ preventScroll:true });
+        inputRef.current?.select?.();
+        return listenProjectKeys(dialogRef, closeDialog);
+      }, [closeDialog]);
+      const handleSubmit = async (event) => {
+        event?.preventDefault?.();
+        if (blocked || renamingRef.current) return;
+        renamingRef.current = true;
+        setRenaming(true);
+        setError(null);
+        try {
+          await onConfirm?.(target.workspaceId, trimmed);
+          renamingRef.current = false;
+          if (mountedRef.current) setRenaming(false);
+          const previous = previousFocusRef.current;
+          onCancelRef.current?.();
+          if (previous?.isConnected) {
+            queueMicrotask(() => { previous.focus?.({ preventScroll:true }); });
+          }
+        } catch (reason) {
+          renamingRef.current = false;
+          if (mountedRef.current) {
+            setRenaming(false);
+            setError(reason instanceof Error ? reason.message : String(reason));
+          }
+        }
+      };
+      const tr = (key, params) => resolveLocalized(t, locale, key, params);
+      const content = h('div',{className:'t3i-modal-backdrop',role:'presentation',onMouseDown:(event) => { if (event.target === event.currentTarget) closeDialog(true); }},
+        h('div',{ref:dialogRef,className:'t3i-modal t3i-project-modal t3i-project-rename-modal',role:'dialog','aria-modal':'true','aria-label':tr('renameWorkspace'),'data-shortcut-modal':'t3i-project-rename'},
+          h('form',{onSubmit:(event) => { void handleSubmit(event); }},
+            h('div',{className:'t3i-modal-header'},
+              h('h3',{className:'t3i-modal-title'},tr('renameWorkspace')),
+              h('button',{type:'button',className:'t3i-modal-close','aria-label':tr('close'),title:tr('close'),disabled:renaming,onClick:() => closeDialog(true)},h(Icon,{name:'close',size:16}))),
+            h('div',{className:'t3i-modal-panel'},
+              target.path ? h('div',{className:'t3i-project-modal-path',title:target.path},target.path) : null,
+              h('input',{
+                ref:inputRef,
+                type:'text',
+                className:'t3i-custom-snooze-input',
+                value:draft,
+                'aria-label':tr('workspaceNameField'),
+                disabled:renaming,
+                onFocus:(event) => { event.target.select?.(); },
+                onChange:(event) => { setDraft(event.target.value); setError(null); },
+                onCompositionStart:() => { composingRef.current = true; },
+                onCompositionEnd:() => { composingRef.current = false; },
+                onKeyDown:(event) => {
+                  if (event.key === 'Enter' && !composingRef.current) {
+                    event.preventDefault();
+                    void handleSubmit();
+                  }
+                },
+              }),
+              duplicate ? h('p',{className:'t3i-custom-snooze-error',role:'alert'},tr('workspaceNameConflict', { name: trimmed })) : null,
+              error ? h('p',{className:'t3i-custom-snooze-error',role:'alert'},error) : null),
+            h('div',{className:'t3i-modal-footer'},
+              h('button',{type:'button',className:'t3i-modal-btn',disabled:renaming,onClick:() => closeDialog(true)},tr('customSnoozeCancel')),
+              h('button',{type:'submit',className:'t3i-modal-btn','data-primary':'true',disabled:blocked},tr('renameWorkspaceShort'))))));
+      if (typeof document !== 'undefined' && document.body) {
+        return require('react-dom').createPortal(content, document.body);
+      }
+      return content;
+    }
+
     /** Self-ticking working duration — mirrors T3 `formatWorkingDurationLabel`. */
     function formatElapsed(ms, locale = 'en', t = null) {
       const seconds = Number.isFinite(ms) ? Math.max(0, Math.floor(ms/1000)) : 0;
@@ -5528,11 +7032,11 @@ window.__ModuleLoader__.load({
 
     /**
      * Desktop Client ModuleLoader only resolves inject + package.json "external"
-     * (currently zod). `dsh-t3-inbox/model` is not on that path, so production uses
+     * (currently zod). `dsh-t3-inbox-plus/model` is not on that path, so production uses
      * the local algorithm below. Optional shared require is diagnostic-only.
      */
     const sharedDeriveCardStatus = (() => {
-      try { return require('dsh-t3-inbox/model').deriveCardStatus; } catch { return null; }
+      try { return require('dsh-t3-inbox-plus/model').deriveCardStatus; } catch { return null; }
     })();
     const cardStatusSource = typeof sharedDeriveCardStatus === 'function' ? 'shared' : 'local';
     /** Mirrors lib/model.js deriveCardStatus (Desktop may not resolve the shared export). */
@@ -5546,10 +7050,10 @@ window.__ModuleLoader__.load({
       );
     }
     function resolvePendingOverlay() {
-      try { return require('dsh-t3-inbox/model').applyClientPendingOverlay; } catch { return null; }
+      try { return require('dsh-t3-inbox-plus/model').applyClientPendingOverlay; } catch { return null; }
     }
     function resolveRunningOverlay() {
-      try { return require('dsh-t3-inbox/model').applyClientRunningOverlay; } catch { return null; }
+      try { return require('dsh-t3-inbox-plus/model').applyClientRunningOverlay; } catch { return null; }
     }
     function localPendingOverlay(card, pendingInteraction) {
       const kind = pendingInteraction === 'approval' || pendingInteraction === 'plan-review' ? 'approval' : pendingInteraction === 'question' ? 'question' : null;
@@ -5561,19 +7065,22 @@ window.__ModuleLoader__.load({
       if (section === 'working' || section === 'snoozed') section = 'active';
       return { ...card, pending, needsYou:true, pendingCount:Math.max(card.pendingCount ?? 0, pending.length), section };
     }
+    function hasActiveQueuedWork(queue) {
+      return Array.isArray(queue) && queue.some((item) => item?.placement !== 'context');
+    }
     function localRunningOverlay(card, sessions) {
       if (!card || !card.running) return card;
       if (!sessions || sessions.phase === 'pending') return card;
       const summary = sessions.byId?.[card.sessionId];
       if (summary?.running !== false) return card;
-      if (card.runtime?.queue?.length > 0) return card;
+      if (hasActiveQueuedWork(card.runtime?.queue)) return card;
       const children = Array.isArray(card.members) ? card.members.slice(1) : [];
       const childRunning = children.some((member) => {
         const childSummary = sessions.byId?.[member?.sessionId];
         return Boolean(
           childSummary?.running === true
           || member?.runtime?.running
-          || member?.runtime?.queue?.length
+          || hasActiveQueuedWork(member?.runtime?.queue)
           || (member?.progress?.turn && !member.progress.turn.end),
         );
       });
@@ -5723,12 +7230,21 @@ window.__ModuleLoader__.load({
       const pinnedIds = workspaces?.pinnedSessionIds ?? workspaces?.pinnedIds ?? [];
       const archivedIds = workspaces?.archivedSessionIds ?? [];
       const summary = sessions?.byId?.[card.sessionId];
+      const workspaceReady = workspaces?.phase === 'ready' && Array.isArray(workspaces?.items);
+      const matchedWorkspace = card.workspaceId
+        ? workspaces?.items?.find((workspace) => workspace.workspaceId === card.workspaceId) ?? null
+        : null;
+      const workspaceId = workspaceReady && card.workspaceId && !matchedWorkspace ? null : card.workspaceId;
+      const workspaceTitle = matchedWorkspace
+        ? matchedWorkspace.title
+        : (workspaceReady && card.workspaceId ? null : card.workspaceTitle);
       const base = {
         ...card,
         pinned:pinnedIds.includes(card.sessionId),
         archived:archivedIds.includes(card.sessionId),
         title:summary?.title ?? card.title,
-        workspaceTitle:workspaces?.items?.find((workspace) => workspace.workspaceId === card.workspaceId)?.title ?? card.workspaceTitle,
+        workspaceId,
+        workspaceTitle,
         canSettle:phase === 'ready' && card.canSettle,
         canSnooze:phase === 'ready' && card.canSnooze,
       };
@@ -5754,10 +7270,11 @@ window.__ModuleLoader__.load({
       const rawText = raw instanceof Error ? raw.message : typeof raw === 'string' ? raw : '';
       let description = null;
       if (code === 'snooze-time-passed') description = t('snoozeTimePassed');
+      else if (code === 'workspace-edit-denied') description = t('errEditWorkspaceDenied');
       else if (code === 'session-missing' || status === 'not-found') description = t('errSessionMissing');
       else if (kind === 'refresh') description = t('errRefreshDesc');
       else if (status === 'stale' || status === 'stale-revision' || status === 'expired' || /expired|stale|revision|context/i.test(rawText)) description = t('errStaleContext');
-      else if (status === 'busy' || /\b(running|busy)\b/i.test(rawText)) description = t('settleBusy');
+      else if (status === 'busy' || /\b(running|busy)\b/i.test(rawText)) description = kind === 'archive' ? t('archiveBusy') : t('settleBusy');
       else if (status === 'needs-input' || /needsYou|pending.*interaction|\binput\b|\bapproval\b/i.test(rawText)) description = t('settleNeedsYou');
       else if (kind !== 'shortcut') description = t('errActionGeneric');
       return { title, description, message:description ?? title };
@@ -5873,6 +7390,9 @@ window.__ModuleLoader__.load({
       const rowRef = React.useRef(null);
       const renameInputRef = React.useRef(null);
       const renameCommittedRef = React.useRef(false);
+      const dragPreviewCleanupRef = React.useRef(null);
+      const dragBlockedRef = React.useRef(false);
+      const restoreDraggableRef = React.useRef(null);
       const inlineRef = React.useRef(null);
       const triggerRef = React.useRef(null);
       const submenuRef = React.useRef(null);
@@ -5915,8 +7435,39 @@ window.__ModuleLoader__.load({
       const snoozeHint = actionDisableHint(card, 'snooze', { pending }, t);
       const restoreHint = actionDisableHint(card, isSettled ? 'restore' : isSnoozed ? 'wake' : 'settle', { pending }, t);
       const shelf = card.pinned ? 'pinned' : (!workingShelfEnabled && card.section === 'working') ? 'active' : card.section;
-      const draggable = shelf !== 'working' && card.section !== 'working' && !card.running && !card.waiting;
+      const reorderDraggable = shelf !== 'working' && card.section !== 'working' && !card.running && !card.waiting;
+      const sessionDraggable = Boolean(card?.sessionId && !card.blank && !card.archived && !renaming);
       const { preview, previewRef, showPreview, hidePreview } = useThreadPreview(rowRef, card.sessionId);
+      React.useEffect(() => () => {
+        dragPreviewCleanupRef.current?.();
+        dragPreviewCleanupRef.current = null;
+        restoreDraggableRef.current?.();
+        restoreDraggableRef.current = null;
+      }, []);
+      const suppressHtml5DragDuringGesture = React.useCallback(() => {
+        restoreDraggableRef.current?.();
+        dragBlockedRef.current = true;
+        const node = rootRef.current;
+        if (node) node.draggable = false;
+        const restore = () => {
+          dragBlockedRef.current = false;
+          if (typeof window !== 'undefined') {
+            window.removeEventListener('pointerup', restore, true);
+            window.removeEventListener('pointercancel', restore, true);
+            window.removeEventListener('mouseup', restore, true);
+            window.removeEventListener('blur', restore);
+          }
+          if (restoreDraggableRef.current === restore) restoreDraggableRef.current = null;
+          if (rootRef.current) rootRef.current.draggable = Boolean(card?.sessionId && !card.blank && !card.archived && !renaming);
+        };
+        restoreDraggableRef.current = restore;
+        if (typeof window !== 'undefined') {
+          window.addEventListener('pointerup', restore, true);
+          window.addEventListener('pointercancel', restore, true);
+          window.addEventListener('mouseup', restore, true);
+          window.addEventListener('blur', restore);
+        }
+      }, [card?.sessionId, card?.blank, card?.archived, renaming]);
       const startRename = React.useCallback(() => {
         if (!canRename) return;
         hidePreview({ force:true });
@@ -5945,13 +7496,48 @@ window.__ModuleLoader__.load({
         input.focus?.({ preventScroll:true });
         input.select?.();
       }, [renaming]);
-      const dragHandlers = draggable && rowDrag?.onMouseDown ? {
+      const dragHandlers = {
         onMouseDown:(event) => {
-          if (renaming || event.target?.closest?.('.t3i-rename-input')) return;
+          if (renaming || event.target?.closest?.('.t3i-rename-input')) {
+            suppressHtml5DragDuringGesture();
+            return;
+          }
+          const fromInteractive = Boolean(event.target?.closest?.(DRAG_INTERACTIVE_SELECTOR));
+          if (fromInteractive) {
+            suppressHtml5DragDuringGesture();
+            return;
+          }
+          dragBlockedRef.current = false;
+          if (!reorderDraggable || !rowDrag?.onMouseDown) return;
           hidePreview({ fromPointer:true });
           rowDrag.onMouseDown(card, shelf, event);
         },
-      } : {};
+        ...(sessionDraggable ? {
+          draggable:true,
+          onDragStart:(event) => {
+            if (renaming || menu || contextMenu || dragBlockedRef.current || (typeof document !== 'undefined' && document.body?.hasAttribute?.('data-t3i-sweeping'))) {
+              event.preventDefault();
+              return;
+            }
+            if (!event.dataTransfer) return;
+            hidePreview({ force:true });
+            event.dataTransfer.effectAllowed = reorderDraggable ? 'copyMove' : 'copy';
+            event.dataTransfer.setData(SESSION_DRAG_TYPE, card.sessionId);
+            if (reorderDraggable) {
+              event.dataTransfer.setData('text/plain', card.sessionId);
+              rowDrag?.onDragStart?.(card, shelf, event);
+            }
+            dragPreviewCleanupRef.current?.();
+            dragPreviewCleanupRef.current = createCardDragPreview(event, rowRef.current ?? rootRef.current);
+          },
+          onDragEnd:(event) => {
+            dragBlockedRef.current = false;
+            dragPreviewCleanupRef.current?.();
+            dragPreviewCleanupRef.current = null;
+            rowDrag?.onDragEnd?.(event);
+          },
+        } : {}),
+      };
       const chooseSnooze = (preset) => {
         const until = pickSnoozePreset(preset);
         setMenu(false); setContextMenu(null); setContextSnooze(false);
@@ -6083,6 +7669,7 @@ window.__ModuleLoader__.load({
       const jumpHintLabel = menu || sweepAction || isDragging ? null : jumpLabel;
       const jumpHint = jumpHintLabel ? h('kbd',{className:'t3i-jump-hint','data-jump-hint':'true','aria-hidden':true},jumpHintLabel) : null;
       const onActionPointerDown = (event) => {
+        suppressHtml5DragDuringGesture();
         if (event.isPrimary === false || event.button !== 0 || primary.disabled || !onSweepStart) { event.stopPropagation(); return; }
         event.stopPropagation();
         onSweepStart(card, cardSweepAction, event);
@@ -6159,12 +7746,15 @@ window.__ModuleLoader__.load({
         !card.archived ? h('button',{type:'button',role:'menuitem',className:'t3i-context-item',disabled:!canMarkUnreadClick,onClick:() => { closeContext(); void runtime.markUnread(card); }},t('markUnread')) : null,
         card.workspaceId ? h('button',{type:'button',role:'menuitem',className:'t3i-context-item',onClick:() => { closeContext(); runtime.setWorkspaceFilter(filteredByThisWorkspace ? [] : [card.workspaceId]); }},filteredByThisWorkspace ? t('showAllProjects') : t('filterBy').replace('{name}', ws.name)) : null) : null;
       const contextMenuPortalTarget = portalRootRef?.current ?? (typeof document !== 'undefined' ? document.body : null);
+      const showUnreadDot = Boolean(unread && (isCompact || corner.status?.tone === 'done'));
+      const unreadDotNode = showUnreadDot ? h('span',{className:'t3i-unread-dot','aria-hidden':true}) : null;
       return h(React.Fragment,null,
-        h('li',{ref:rootRef,className:`t3i-item${rowDrag?.isPeer ? ' t3i-drag-peer' : ''}`,'data-variant':isCompact ? 'compact' : 'card','data-session-id':card.sessionId,'data-drag-item-id':card.sessionId,'data-section':card.pinned ? 'pinned' : card.section,'data-shelf':shelf,'data-working':corner.status?.tone === 'working' ? 'true' : undefined,'data-unread':unread ? 'true' : undefined,'data-selected':selected ? 'true' : undefined,'data-sweep':sweepAction ?? undefined,'data-has-meta':(!isCompact && hasMeta) ? 'true' : undefined,'data-drag-enabled':draggable ? 'true' : undefined,'data-drag-peer':rowDrag?.isPeer ? 'true' : undefined,'data-dragging':isDragging ? 'true' : undefined,'data-recede':shouldRecedeCard(card, unread, current, corner.status?.tone === 'failed' || corner.status?.tone === 'limited', selected, Boolean(sweepAction) || isDragging) ? 'true' : undefined,'data-failed-read':(corner.status?.tone === 'failed' && !unread && !card.woke) ? 'true' : undefined,style:rowDrag?.style,onContextMenu:openContext,onMouseEnter:(event) => { if (renaming || menu || contextMenu || isDragging) return; if (!closestTooltipTrigger(event?.target)) showPreview(); },onMouseOver:(event) => { if (renaming || menu || contextMenu || isDragging) return; if (event?.relatedTarget && rootRef.current?.contains(event.relatedTarget) && closestTooltipTrigger(event.relatedTarget) && !closestTooltipTrigger(event?.target)) showPreview(); },onMouseLeave:() => hidePreview({ fromPointer:true }),...dragHandlers},
+        h('li',{ref:rootRef,className:`t3i-item${rowDrag?.isPeer ? ' t3i-drag-peer' : ''}`,'data-variant':isCompact ? 'compact' : 'card','data-session-id':card.sessionId,'data-drag-item-id':card.sessionId,'data-section':card.pinned ? 'pinned' : card.section,'data-shelf':shelf,'data-working':corner.status?.tone === 'working' ? 'true' : undefined,'data-unread':unread ? 'true' : undefined,'data-selected':selected ? 'true' : undefined,'data-sweep':sweepAction ?? undefined,'data-has-meta':(!isCompact && hasMeta) ? 'true' : undefined,'data-drag-enabled':reorderDraggable ? 'true' : undefined,'data-drag-peer':rowDrag?.isPeer ? 'true' : undefined,'data-dragging':isDragging ? 'true' : undefined,'data-recede':shouldRecedeCard(card, unread, current, corner.status?.tone === 'failed' || corner.status?.tone === 'limited', selected, Boolean(sweepAction) || isDragging) ? 'true' : undefined,'data-failed-read':(corner.status?.tone === 'failed' && !unread && !card.woke) ? 'true' : undefined,style:rowDrag?.style,onContextMenu:openContext,onMouseEnter:(event) => { if (renaming || menu || contextMenu || isDragging) return; if (!closestTooltipTrigger(event?.target)) showPreview(); },onMouseOver:(event) => { if (renaming || menu || contextMenu || isDragging) return; if (event?.relatedTarget && rootRef.current?.contains(event.relatedTarget) && closestTooltipTrigger(event.relatedTarget) && !closestTooltipTrigger(event?.target)) showPreview(); },onMouseLeave:() => hidePreview({ fromPointer:true }),...dragHandlers},
           isCompact
             ? h('div',rowProps,
                 h(Monogram,{card}),
                 h('span',{className:'t3i-row-main'},
+                  unreadDotNode,
                   titleNode),
                 isDragging ? inlineDropVerb : h('span',{className:'t3i-slim-slot','data-jump':jumpHint ? 'true' : undefined},
                   isSnoozed && wakeRemain
@@ -6194,7 +7784,7 @@ window.__ModuleLoader__.load({
                       jumpHint,
                       sweepBadge))),
                 h('span',{className:'t3i-card-bottom'},
-                  h('span',{className:'t3i-row-main'},titleNode)),
+                  h('span',{className:'t3i-row-main'},unreadDotNode,titleNode)),
                 hasMeta ? h('span',{className:'t3i-card-meta-line','aria-hidden':true},
                   h('span',{className:'t3i-card-meta-branch',title:card.worktree && card.branch ? resolveLocalized(t, locale, 'worktreeLabel', {branch:card.branch}) : undefined},
                     card.worktree ? h(Icon,{name:'folderGit2',size:14,className:'t3i-card-meta-worktree-icon'}) : null,
@@ -6288,7 +7878,7 @@ window.__ModuleLoader__.load({
         const timer = setTimeout(() => runtime.dismissUndo(undo.id ?? undo.operationId),remaining);
         return () => clearTimeout(timer);
       },[undo.expiresAt,undo.id,undo.operationId,runtime]);
-      const actionKey = undo.action === 'Snoozed' ? 'undoSnoozed' : undo.action === 'Unpinned' ? 'undoUnpinned' : 'undoSettled';
+      const actionKey = undo.action === 'Snoozed' ? 'undoSnoozed' : undo.action === 'Unpinned' ? 'undoUnpinned' : undo.action === 'Archived' ? 'undoArchived' : 'undoSettled';
       const summary = (undo.count ?? 1) === 1 ? t(actionKey) : `${t(actionKey)} ${undo.count}`;
       const pending = (undo.items ?? [undo]).some((item) => Boolean(runtime.store.getSnapshot().pendingActions[item.sessionId]));
       return h('div',{className:'t3i-undo',role:'status'},h('span',null,summary),
@@ -6322,8 +7912,8 @@ window.__ModuleLoader__.load({
       if (!activeUndo) return h('span',{style:{flex:'1'}});
       const locale = runtime.locale();
       const count = activeUndo.count ?? activeUndo.items?.length ?? 1;
-      const oneKey = activeUndo.action === 'Snoozed' ? 'undoSnoozedOne' : activeUndo.action === 'Unpinned' ? 'undoUnpinnedOne' : 'undoSettledOne';
-      const manyKey = activeUndo.action === 'Snoozed' ? 'undoSnoozedMany' : activeUndo.action === 'Unpinned' ? 'undoUnpinnedMany' : 'undoSettledMany';
+      const oneKey = activeUndo.action === 'Snoozed' ? 'undoSnoozedOne' : activeUndo.action === 'Unpinned' ? 'undoUnpinnedOne' : activeUndo.action === 'Archived' ? 'undoArchivedOne' : 'undoSettledOne';
+      const manyKey = activeUndo.action === 'Snoozed' ? 'undoSnoozedMany' : activeUndo.action === 'Unpinned' ? 'undoUnpinnedMany' : activeUndo.action === 'Archived' ? 'undoArchivedMany' : 'undoSettledMany';
       const summaryText = resolveLocalized(t, locale, count === 1 ? oneKey : manyKey, { count });
       const shortcut = runtime.undoShortcutLabel?.() ?? (isMacPlatform(runtime.shortcuts) ? '⌘Z' : 'Ctrl+Z');
       const buttonLabel = shortcut ? resolveLocalized(t, locale, 'undoToUndo', { shortcut }) : resolveLocalized(t, locale, 'undoButtonPlain');
@@ -6342,17 +7932,150 @@ window.__ModuleLoader__.load({
       return h('span',{className:'t3i-foot-panel-glyph','aria-hidden':true},glyph);
     }
 
-    function InboxFooter({ undo, panelsPosition = 'footer', globalPanels = [], activePanelId = null, renderFactorySlot = null, runtime, t }) {
-      const showPanels = panelsPosition === 'footer' && globalPanels.length > 0;
-      const inlinePanels = showPanels
-        ? (globalPanels.length <= MAX_FOOTER_PANELS ? globalPanels : globalPanels.slice(0, MAX_FOOTER_PANELS - 1))
-        : [];
-      const overflowPanels = showPanels && globalPanels.length > MAX_FOOTER_PANELS
-        ? globalPanels.slice(MAX_FOOTER_PANELS - 1)
-        : [];
+    function useSomaBadge(workbenchUrl, activePanelId) {
+      const [badge, setBadge] = React.useState(null);
+      React.useEffect(() => {
+        if (!workbenchUrl || typeof globalThis.fetch !== 'function') {
+          setBadge(null);
+          return undefined;
+        }
+        let alive = true;
+        let timer = null;
+        let inflight = null;
+        const schedule = (delay) => {
+          if (!alive) return;
+          if (timer !== null) { clearTimeout(timer); timer = null; }
+          timer = setTimeout(() => { timer = null; void poll(); }, delay);
+        };
+        const poll = async () => {
+          if (!alive) return;
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+            schedule(SOMA_POLL_MS);
+            return;
+          }
+          if (inflight) return;
+          const controller = new AbortController();
+          inflight = controller;
+          const timeoutId = setTimeout(() => controller.abort(), 8000);
+          try {
+            const response = await globalThis.fetch(workbenchUrl, {
+              method: 'GET', credentials: 'same-origin', cache: 'no-store', signal: controller.signal,
+            });
+            if (response && response.ok) {
+              const payload = await response.json();
+              const next = computeSomaBadge(payload);
+              if (alive && next) {
+                setBadge((prev) => (prev && prev.attention === next.attention && prev.activeWorkers === next.activeWorkers ? prev : next));
+              }
+            }
+          } catch {
+            // Silent degradation: never pollute console or toast when Soma endpoint is unavailable or offline.
+          } finally {
+            clearTimeout(timeoutId);
+            if (inflight === controller) inflight = null;
+            if (alive) schedule(SOMA_POLL_MS);
+          }
+        };
+        const onVisibility = () => {
+          if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+            if (timer !== null) { clearTimeout(timer); timer = null; }
+            void poll();
+          }
+        };
+        if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+          document.addEventListener('visibilitychange', onVisibility);
+        }
+        void poll();
+        return () => {
+          alive = false;
+          if (timer !== null) clearTimeout(timer);
+          inflight?.abort();
+          if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+            document.removeEventListener('visibilitychange', onVisibility);
+          }
+        };
+      }, [workbenchUrl, activePanelId]);
+      return badge;
+    }
+
+    function SomaFixedEntry({ panel, fallbackLabel = 'Soma', active = false, badge = null, renderFactorySlot = null, runtime }) {
+      if (!panel) return null;
+      const attention = badge?.attention ?? 0;
+      const activeWorkers = badge?.activeWorkers ?? 0;
+      const label = panel.label || fallbackLabel;
+      const detail = attention > 0
+        ? `${label}（${attention} 项待处理）`
+        : activeWorkers > 0 ? `${label}（${activeWorkers} 个 Worker 运行中）` : label;
+      const fallback = h(Icon, { name:'panels', size:16 });
+      const glyph = typeof renderFactorySlot === 'function'
+        ? (renderFactorySlot('sidebar.panel.icon', { id:panel.id, size:16, active }, { fallback }) ?? fallback)
+        : fallback;
+      return h('div', { className:'t3i-sa-dock', 'data-soma-dock':'true', 'data-superagent-dock':'true' },
+        h('button', {
+          type:'button',
+          className:'t3i-sa-entry',
+          'data-soma-entry':'true',
+          'data-superagent-entry':'true',
+          'data-panel-id':panel.id,
+          'data-active':active ? 'true' : undefined,
+          'aria-pressed':active,
+          'aria-current':active ? 'page' : undefined,
+          'aria-label':detail,
+          title:detail,
+          onClick:() => runtime.toggleGlobalPanel(panel.id),
+        },
+        h('span', { className:'t3i-sa-icon', 'aria-hidden':true }, glyph),
+        h('span', { className:'t3i-sa-label' }, label),
+        attention > 0
+          ? h('span', { className:'t3i-sa-badge', 'data-soma-badge':String(attention), 'data-superagent-badge':String(attention), 'aria-hidden':true }, attention > 99 ? '99+' : String(attention))
+          : activeWorkers > 0
+            ? h('span', { className:'t3i-sa-working', 'aria-hidden':true }, h('span', { className:'t3i-sa-working-dot' }), String(activeWorkers))
+            : null));
+    }
+
+    // Only DSH's own sidebar can render sidebar.footer.action (renderSlot is bound to the declaring entry),
+    // so the More menu lists the host-rendered buttons and forwards the click to them.
+    function collectHostFooterActions(fromElement) {
+      let outlet = null;
+      for (let node = fromElement?.parentElement ?? null; node && !outlet; node = node.parentElement) {
+        outlet = node.querySelector?.('[data-slot="sidebar.footer.action"]') ?? null;
+      }
+      if (!outlet) return [];
+      const items = [];
+      for (const child of outlet.children) {
+        const button = child.matches?.('button') ? child : child.querySelector?.('button');
+        if (!button || button.disabled) continue;
+        const label = (button.getAttribute('aria-label') || button.getAttribute('title') || button.textContent || '').trim();
+        if (!label) continue;
+        items.push({ button, label, icon: button.querySelector('svg')?.cloneNode(true) ?? null });
+      }
+      return items;
+    }
+
+    function HostActionGlyph({ icon }) {
+      const attach = React.useCallback((node) => {
+        if (node && icon && node.firstChild !== icon) node.replaceChildren(icon);
+      },[icon]);
+      if (!icon) return h('span',{className:'t3i-foot-panel-glyph','aria-hidden':true},h(Icon,{name:'panels',size:16}));
+      return h('span',{ref:attach,className:'t3i-foot-panel-glyph','aria-hidden':true});
+    }
+
+    function InboxFooter({ undo, panelsPosition = 'footer', globalPanels = [], activePanelId = null, renderFactorySlot = null, hasFooterActions = false, canArchive = false, settledCount = 0, archiveOpen = false, archiveBtnRef = null, onOpenArchive = null, runtime, t }) {
+      const footerPanels = panelsPosition === 'footer' ? globalPanels : [];
+      const needsMore = hasFooterActions || footerPanels.length > MAX_FOOTER_PANELS || footerPanels.some((panel) => FOOTER_MENU_PANEL_IDS.has(panel.id));
+      const inlinePanels = footerPanels
+        .slice(0, needsMore ? MAX_FOOTER_PANELS - 1 : MAX_FOOTER_PANELS)
+        .filter((panel) => !FOOTER_MENU_PANEL_IDS.has(panel.id));
+      const overflowPanels = footerPanels.filter((panel) => !inlinePanels.includes(panel));
+      const showMore = overflowPanels.length > 0 || hasFooterActions;
       const overflowActive = overflowPanels.some((panel) => panel.id === activePanelId);
+      const locale = runtime.locale();
+      const archiveLabel = settledCount > 0
+        ? resolveLocalized(t, locale, 'archiveSettledButtonCount', { count: settledCount })
+        : resolveLocalized(t, locale, 'archiveSettledButton');
       const [moreOpen,setMoreOpen] = React.useState(false);
       const [morePlace,setMorePlace] = React.useState(null);
+      const [actionItems,setActionItems] = React.useState([]);
       const footRef = React.useRef(null);
       const moreAnchorRef = React.useRef(null);
       const moreBtnRef = React.useRef(null);
@@ -6375,11 +8098,14 @@ window.__ModuleLoader__.load({
       },[]);
 
       React.useEffect(() => {
-        if (!showPanels || overflowPanels.length === 0) {
+        if (!showMore) {
           setMoreOpen(false);
           setMorePlace(null);
         }
-      },[showPanels, overflowPanels.length]);
+      },[showMore]);
+      React.useEffect(() => {
+        if (!hasFooterActions) setActionItems([]);
+      },[hasFooterActions]);
 
       React.useEffect(() => {
         if (!moreOpen) return undefined;
@@ -6439,7 +8165,7 @@ window.__ModuleLoader__.load({
             onClick:() => { setMoreOpen(false); runtime.toggleGlobalPanel(panel.id); },
           },h(FooterPanelIcon,{id:panel.id,active,renderFactorySlot}));
         }),
-        overflowPanels.length > 0 ? h('div',{ref:moreAnchorRef,className:'t3i-filter-anchor'},
+        showMore ? h('div',{ref:moreAnchorRef,className:'t3i-filter-anchor'},
           h(ActionButton,{
             icon:'moreHorizontal',
             label:t('moreGlobalPanels'),
@@ -6451,6 +8177,7 @@ window.__ModuleLoader__.load({
             tooltipSuppressed:moreOpen,
             onClick:() => {
               if (moreOpen) { setMoreOpen(false); return; }
+              setActionItems(hasFooterActions ? collectHostFooterActions(footRef.current) : []);
               setMorePlace(placeMoreMenu());
               setMoreOpen(true);
             },
@@ -6482,8 +8209,39 @@ window.__ModuleLoader__.load({
                 h(FooterPanelIcon,{id:panel.id,active,renderFactorySlot}),
                 h('span',{className:'t3i-project-option-label'},panel.label),
                 active ? h(Icon,{name:'check',size:14,className:'t3i-foot-panel-check'}) : null);
-            })) : null) : null,
-        h(FootUndo,{undo,runtime,t}));
+            }),
+            overflowPanels.length > 0 && actionItems.length > 0 ? h('div',{key:'host-actions-separator',className:'t3i-foot-menu-separator',role:'separator'}) : null,
+            ...actionItems.map((item, index) => h('button',{
+              key:`host-action-${index}`,
+              type:'button',
+              role:'menuitem',
+              className:'t3i-project-option t3i-foot-panel-option t3i-foot-action-option',
+              'data-host-footer-action':String(index),
+              onClick:() => {
+                setMoreOpen(false);
+                moreBtnRef.current?.focus?.({ preventScroll:true });
+                if (item.button.isConnected) item.button.click();
+              },
+            },
+              h(HostActionGlyph,{icon:item.icon}),
+              h('span',{className:'t3i-project-option-label'},item.label)))) : null) : null,
+        h(FootUndo,{undo,runtime,t}),
+        canArchive ? h(TooltipButton,{
+          buttonRef:archiveBtnRef,
+          type:'button',
+          className:'t3i-icon-button t3i-foot-archive',
+          'aria-label':archiveLabel,
+          'aria-haspopup':'dialog',
+          'aria-expanded':archiveOpen,
+          'data-active':archiveOpen ? 'true' : undefined,
+          tooltip:archiveLabel,
+          tooltipSide:'top',
+          tooltipSuppressed:archiveOpen,
+          onPointerDown:stopRow(),
+          onClick:() => { setMoreOpen(false); onOpenArchive?.(); },
+        },
+          h(Icon,{name:'archive',size:16}),
+          settledCount > 0 ? h('span',{className:'t3i-foot-archive-badge','aria-hidden':true},settledCount > 99 ? '99+' : String(settledCount)) : null) : null);
     }
 
     function navigateMenuItems(event, container) {
@@ -6621,7 +8379,9 @@ window.__ModuleLoader__.load({
       const unsettledCards = cards.filter((card) => (card.pinned || card.section !== 'settled') && !card.archived);
       const snoozedCards = cards.filter((card) => isCardSnoozed(card) && !card.archived);
       const unreadCards = cards.filter((card) => !card.archived && hasCompletedTurn(card));
-      const archivableCards = cards.filter((card) => !card.archived);
+      const unarchivedCards = cards.filter((card) => !card.archived);
+      const hasRunningSelected = unarchivedCards.some((card) => card.running && !card.needsYou);
+      const archivableCards = unarchivedCards.filter((card) => !(card.running && !card.needsYou));
       return {
         pinnedCards,
         settledCards,
@@ -6639,8 +8399,8 @@ window.__ModuleLoader__.load({
         canWake: snoozedCards.length > 0 && !snoozedCards.some((card) => Boolean(pendingMap[card.sessionId] || card.treeError)),
         showSnooze: cards.length > 0 && cards.every((card) => !card.archived && snoozeClickable(card, Boolean(pendingMap[card.sessionId]))),
         canMarkUnread: unreadCards.length > 0 && !unreadCards.some((card) => Boolean(pendingMap[card.sessionId])),
-        showArchive: Boolean(canArchiveApi) && archivableCards.length > 0,
-        canArchive: Boolean(canArchiveApi) && archivableCards.length > 0 && !archivableCards.some((card) => Boolean(pendingMap[card.sessionId])),
+        showArchive: Boolean(canArchiveApi) && unarchivedCards.length > 0,
+        canArchive: Boolean(canArchiveApi) && archivableCards.length > 0 && !hasRunningSelected && !archivableCards.some((card) => Boolean(pendingMap[card.sessionId])),
         presets: (presets ?? []).map((preset) => ({
           preset,
           id:`snooze-${preset.id}`,
@@ -6727,6 +8487,8 @@ window.__ModuleLoader__.load({
       const [filterPlace,setFilterPlace] = React.useState(null);
       const [projectQuery,setProjectQuery] = React.useState('');
       const [batchMenu,setBatchMenu] = React.useState(null);
+      const [archiveModalOpen,setArchiveModalOpen] = React.useState(false);
+      const [projectAction,setProjectAction] = React.useState(null);
       const [sweepState,setSweepState] = React.useState(null);
       const [dragState,setDragState] = React.useState(null);
       const [orderRevision,setOrderRevision] = React.useState(0);
@@ -6735,10 +8497,12 @@ window.__ModuleLoader__.load({
       const scrollRef = React.useRef(null);
       const filterAnchorRef = React.useRef(null);
       const filterTriggerRef = React.useRef(null);
+      const addProjectTriggerRef = React.useRef(null);
       const projectQueryRef = React.useRef(null);
       const newAnchorRef = React.useRef(null);
       const newTriggerRef = React.useRef(null);
       const newMenuRef = React.useRef(null);
+      const archiveBtnRef = React.useRef(null);
       const newMenuId = React.useId();
       const filterOptionsRef = React.useRef([]);
       const activeFilterIdxRef = React.useRef(-1);
@@ -6754,6 +8518,7 @@ window.__ModuleLoader__.load({
       const sweepCleanupRef = React.useRef(null);
       const sweepClickCleanupRef = React.useRef(null);
       const dragCleanupRef = React.useRef(null);
+      const dragSessionRef = React.useRef(null);
       const dragStateRef = React.useRef(null);
       const dragSelectionRef = React.useRef({ zone:null, slot:null });
       const latestPointerYRef = React.useRef(0);
@@ -6941,7 +8706,21 @@ window.__ModuleLoader__.load({
       },[newMenuOpen,closeNewMenu,placeNewMenu]);
       const applyPendingOverlay = React.useMemo(() => resolvePendingOverlay(), []);
       const applyRunningOverlay = React.useMemo(() => resolveRunningOverlay(), []);
-      const cards = useWorkingGrace((view.remote?.cards ?? []).map((card) => enrichCard(card, workspaces, sessions, view.remote?.phase, applyPendingOverlay, applyRunningOverlay, view.optimisticCards)));
+      const cards = useWorkingGrace((view.remote?.cards ?? []).filter((card) => !isSomaPaSession(card)).map((card) => enrichCard(card, workspaces, sessions, view.remote?.phase, applyPendingOverlay, applyRunningOverlay, view.optimisticCards)));
+      const globalPanels = view.globalPanels ?? [];
+      const somaMatch = (() => {
+        for (const target of SOMA_PANEL_TARGETS) {
+          const found = globalPanels.find((item) => item.id === target.id);
+          if (found) return { panel: found, target };
+        }
+        return null;
+      })();
+      const somaPanel = somaMatch?.panel ?? null;
+      const footerGlobalPanels = somaPanel
+        ? globalPanels.filter((item) => item.id !== somaPanel.id)
+        : globalPanels;
+      const somaActive = Boolean(somaPanel) && (panel?.activePanelId ?? null) === somaPanel.id;
+      const somaBadge = useSomaBadge(somaMatch?.target.workbenchUrl ?? null, panel?.activePanelId ?? null);
       const searchRef = React.useRef(null);
       const selectedIds = view.workspaceIds?.length ? view.workspaceIds : (view.workspaceId ? [view.workspaceId] : []);
       const selectedSet = new Set(selectedIds);
@@ -6951,10 +8730,18 @@ window.__ModuleLoader__.load({
       }, [scopeKey, runtime]);
       const panelKey = (panel?.activePanelId ?? null) ?? 'conversation';
       const activeSessionId = panelKey === 'conversation' ? currentSessionId : null;
-      const workspaceItems = workspaces?.items ?? [];
+      const workspaceItems = useWorkspaceFolders(runtime, workspaces?.items ?? []);
       const selectedProjects = selectedIds.map((id) => workspaceItems.find((workspace) => workspace.workspaceId === id)).filter(Boolean);
       const normalizedProjectQuery = projectQuery.trim().toLocaleLowerCase();
-      const filteredProjects = workspaceItems.filter((workspace) => !normalizedProjectQuery || `${workspace.title ?? ''} ${workspace.path ?? ''} ${workspace.workspaceId}`.toLocaleLowerCase().includes(normalizedProjectQuery));
+      const filteredProjects = React.useMemo(() => {
+        if (!normalizedProjectQuery) return workspaceItems;
+        const matches = (value) => (value ?? '').toLocaleLowerCase().includes(normalizedProjectQuery);
+        return workspaceItems.flatMap((workspace) => {
+          if (matches(workspace.title) || matches(workspace.workspaceId)) return [workspace];
+          const matchedPath = (workspace.folderPaths ?? [workspace.path]).find(matches);
+          return matchedPath ? [{ ...workspace, matchedPath }] : [];
+        });
+      }, [workspaceItems, normalizedProjectQuery]);
       const showAllFilterOption = !normalizedProjectQuery;
       const filterOptions = [
         ...(showAllFilterOption ? [{ kind:'all', key:'__all__' }] : []),
@@ -6965,6 +8752,8 @@ window.__ModuleLoader__.load({
       activeFilterIdxRef.current = activeFilterIdx;
       selectedIdsRef.current = selectedIds;
       selectedSetRef.current = selectedSet;
+      const scopedCards = cards.filter((card) => (selectedSet.size === 0 || selectedSet.has(card.workspaceId)) && (!card.archived || card.needsYou));
+      const archivedSearch = scopedCards.some((card) => card.archived) ? 'include' : 'exclude';
       const query = view.search.trim();
       React.useEffect(() => { setSearchHighlightId(null); }, [query]);
       React.useEffect(() => {
@@ -6975,36 +8764,42 @@ window.__ModuleLoader__.load({
         }
         if (typeof runtime.searchSessionContent !== 'function') return undefined;
         const controller = new AbortController();
-        const timer = setTimeout(() => {
-          void (async () => {
-            try {
-              const res = await runtime.searchSessionContent(query, controller.signal);
-              if (controller.signal.aborted) return;
-              const rawItems = Array.isArray(res?.value?.items) ? res.value.items : Array.isArray(res?.items) ? res.items : Array.isArray(res) ? res : [];
-              const byId = new Map();
-              for (const item of rawItems) {
-                if (!item?.sessionId || byId.has(item.sessionId)) continue;
-                byId.set(item.sessionId, item.snippet ?? item.excerpt ?? null);
-              }
-              const prevOrder = shownMessageOrderRef.current;
-              const nextOrder = [
-                ...prevOrder.filter((id) => byId.has(id)),
-                ...[...byId.keys()].filter((id) => !prevOrder.includes(id)),
-              ];
-              shownMessageOrderRef.current = nextOrder;
-              setMessageSearch({ query, items:nextOrder.map((sessionId) => ({ sessionId, snippet:byId.get(sessionId) ?? null })) });
-            } catch {
-              if (!controller.signal.aborted) setMessageSearch({ query, items:[] });
-            }
-          })();
+        const byId = new Map();
+        const previous = shownMessageOrderRef.current;
+        const publish = (items, notice) => {
+          if (controller.signal.aborted) return;
+          for (const item of items) {
+            if (item?.sessionId && !byId.has(item.sessionId)) byId.set(item.sessionId, item);
+          }
+          const order = [
+            ...previous.filter((id) => byId.has(id)),
+            ...[...byId.keys()].filter((id) => !previous.includes(id)),
+          ];
+          shownMessageOrderRef.current = order;
+          setMessageSearch({ query, notice, items:order.map((id) => byId.get(id)) });
+        };
+        const timer = setTimeout(async () => {
+          try {
+            const res = await runtime.searchSessionContent(query, controller.signal,
+              (batch) => publish(batch, 'messageSearchPending'), archivedSearch);
+            if (res?.ok === false) throw res.error;
+            const result = res?.value ?? res;
+            const notice = result?.available === false ? 'messageSearchUnavailable'
+              : result?.complete === false ? 'messageSearchIncomplete'
+              : result?.hasMore ? 'messageSearchMore' : null;
+            publish(Array.isArray(result) ? result : result?.items ?? [], notice);
+          } catch {
+            publish([], 'messageSearchFailed');
+          }
         }, 140);
         return () => {
           clearTimeout(timer);
           controller.abort();
         };
-      }, [query, runtime]);
+      }, [query, runtime, archivedSearch]);
       void orderRevision;
-      const scopedCards = cards.filter((card) => (selectedSet.size === 0 || selectedSet.has(card.workspaceId)) && (!card.archived || card.needsYou));
+      const searchNotice = messageSearch.query === query ? messageSearch.notice
+        : typeof runtime.searchSessionContent === 'function' ? 'messageSearchPending' : null;
       const ordered = visibleOrderedCards(scopedCards, view, activeSessionId);
       const titleHits = ordered.searchHits ?? [];
       const titleHitIds = new Set(titleHits.map((hit) => hit.card.sessionId));
@@ -7014,7 +8809,9 @@ window.__ModuleLoader__.load({
             .filter((item) => !titleHitIds.has(item.sessionId))
             .map((item) => {
               const card = scopedById.get(item.sessionId);
-              return card ? { card, ranges:null, snippet:item.snippet ?? null } : null;
+              if (!card) return null;
+              if (item.field === 'title') return { card, ranges:item.snippet === card.title ? item.highlights : null };
+              return { card, ranges:null, snippet:item.snippet ?? item.excerpt ?? null, snippetRanges:item.highlights };
             })
             .filter(Boolean)
         : [];
@@ -7056,12 +8853,20 @@ window.__ModuleLoader__.load({
       const dragSettledLimit = Number.isFinite(view.settledLimit) ? view.settledLimit : SETTLED_INITIAL_COUNT;
       dragSettledOpenRef.current = dragSettledOpen;
       dragSettledLimitRef.current = dragSettledLimit;
+      const canArchive = typeof runtime.archiveMany === 'function';
+      const archivableSettledCards = sorted(scopedCards.filter((card) => !card.archived), 'settled', view.workingShelfEnabled !== false);
+      React.useEffect(() => {
+        if (!wide || view.mode !== 'inbox' || !canArchive) setArchiveModalOpen(false);
+      },[wide, view.mode, canArchive]);
+      React.useEffect(() => {
+        if (!wide || view.mode !== 'inbox') setProjectAction(null);
+      },[wide, view.mode]);
       const selectedThreadSet = new Set(view.selectedIds ?? []);
       const customSnoozeBatchCards = view.customSnoozeSessionIds?.length
         ? view.customSnoozeSessionIds.map((id) => cards.find((card) => card.sessionId === id)).filter(Boolean)
         : [];
       const customSnoozeCard = !customSnoozeBatchCards.length && view.customSnoozeSessionId ? cards.find((card) => card.sessionId === view.customSnoozeSessionId) : null;
-      const jumpBlocked = !wide || view.mode !== 'inbox' || Boolean(query) || filterOpen || newMenuOpen || Boolean(customSnoozeCard) || customSnoozeBatchCards.length > 0 || Boolean(batchMenu) || Boolean(dragState);
+      const jumpBlocked = !wide || view.mode !== 'inbox' || Boolean(query) || filterOpen || newMenuOpen || archiveModalOpen || Boolean(projectAction) || Boolean(customSnoozeCard) || customSnoozeBatchCards.length > 0 || Boolean(batchMenu) || Boolean(dragState);
       const jumpLabels = useJumpHints({ catalog: runtime.shortcuts?.catalog, blocked: jumpBlocked, mac: isMacPlatform(runtime.shortcuts) });
       const jumpBySessionId = new Map();
       if (jumpLabels) {
@@ -7074,7 +8879,7 @@ window.__ModuleLoader__.load({
         if (!view.selectedIds?.length) return;
         const onKey = (event) => {
           if (event.key !== 'Escape') return;
-          if (filterOpen || batchMenu || customSnoozeCard || customSnoozeBatchCards.length > 0) return;
+          if (filterOpen || batchMenu || archiveModalOpen || projectAction || customSnoozeCard || customSnoozeBatchCards.length > 0) return;
           if (document.querySelector('.t3i-snooze-menu, .t3i-context-menu')) return;
           if (document.activeElement === searchRef.current && view.search) return;
           event.preventDefault();
@@ -7083,7 +8888,7 @@ window.__ModuleLoader__.load({
         };
         window.addEventListener('keydown', onKey);
         return () => window.removeEventListener('keydown', onKey);
-      },[view.selectedIds?.length, filterOpen, batchMenu, customSnoozeCard, customSnoozeBatchCards.length, view.search, runtime]);
+      },[view.selectedIds?.length, filterOpen, batchMenu, archiveModalOpen, projectAction, customSnoozeCard, customSnoozeBatchCards.length, view.search, runtime]);
       const startSweep = React.useCallback((originCard, action, downEvent) => {
         sweepCleanupRef.current?.();
         const originId = originCard.sessionId;
@@ -7258,20 +9063,20 @@ window.__ModuleLoader__.load({
         else if (verb === 'wake') void runtime.act(card, 'wake', opts);
       },[runtime]);
 
-      const startDrag = React.useCallback((originCard, originShelf, downEvent) => {
-        if (downEvent.button !== 0 || downEvent.metaKey || downEvent.ctrlKey || downEvent.altKey || downEvent.shiftKey) return;
-        if (downEvent.target?.closest?.('button, input, select, textarea, a, [role="menuitem"], .t3i-actions, .t3i-tip-host, .t3i-pin, .t3i-slim-action, .t3i-snooze-action')) return;
-        if (filterOpen || batchMenu || customSnoozeCard || customSnoozeBatchCards.length > 0 || sweepState) return;
+      const beginSidebarDrag = React.useCallback((originCard, originShelf, initEvent, initialMode = 'mouse') => {
+        if (filterOpen || batchMenu || archiveModalOpen || projectAction || customSnoozeCard || customSnoozeBatchCards.length > 0 || sweepState) return;
         dragCleanupRef.current?.();
         const originKey = originCard.sessionId;
-        const originClientX = downEvent.clientX ?? 0;
-        const originClientY = downEvent.clientY ?? 0;
+        const originClientX = initEvent?.clientX ?? 0;
+        const originClientY = initEvent?.clientY ?? 0;
         const scrollEl = scrollRef.current;
         const originScrollTop = scrollEl?.scrollTop ?? 0;
         let latestClientX = originClientX;
         let latestClientY = originClientY;
         latestPointerYRef.current = originClientY;
+        let mode = initialMode;
         let activated = false;
+        let finished = false;
         let autoScrollTimer = 0;
 
         const isOutsideSidebarX = (clientX) => {
@@ -7281,28 +9086,17 @@ window.__ModuleLoader__.load({
           return clientX < rect.left - 8 || clientX > rect.right + 8;
         };
         const computeDeltaY = () => (latestClientY - originClientY) + ((scrollRef.current?.scrollTop ?? 0) - originScrollTop);
-        const buildCurrentItems = () => {
-          const snapState = runtime.store.getSnapshot();
-          return buildDragItems(
-            orderedSectionsRef.current,
-            Boolean(snapState.workingOpen),
-            Boolean(snapState.snoozedOpen),
-            dragSettledOpenRef.current,
-            dragSettledLimitRef.current,
-            activeSessionIdRef.current,
-          );
-        };
-        const updateDragState = () => {
+        const updateDragState = (forceOutside = null) => {
           const current = dragStateRef.current;
           if (!current || current.activeKey !== originKey) return;
           const deltaY = computeDeltaY();
-          const outsideBounds = isOutsideSidebarX(latestClientX);
+          const outsideBounds = forceOutside === true ? true : (forceOutside === false ? false : isOutsideSidebarX(latestClientX));
           const scrollDelta = current.baseMetrics ? ((scrollRef.current?.scrollTop ?? 0) - (current.baseScrollTop ?? 0)) : 0;
           const metrics = current.baseMetrics
             ? shiftDragMetrics(current.baseMetrics, scrollDelta)
             : current.metrics;
           if (outsideBounds) {
-            const next = { ...current, metrics, deltaY, outsideBounds:true, disallowed:true, targetShelf:null, overId:originKey, slotIndex:null };
+            const next = { ...current, source:mode, metrics, deltaY, outsideBounds:true, disallowed:true, targetShelf:null, overId:originKey, slotIndex:null };
             dragStateRef.current = next;
             setDragState(next);
             return;
@@ -7320,11 +9114,11 @@ window.__ModuleLoader__.load({
               pendingActions:runtime.store.getSnapshot().pendingActions,
             });
             dragSelectionRef.current = { zone:sel.zone, slot:sel.slot };
-            const next = { ...current, metrics, deltaY, outsideBounds:false, overId:sel.overId, targetShelf:sel.disallowed ? null : sel.zone, slotIndex:sel.slot, disallowed:sel.disallowed };
+            const next = { ...current, source:mode, metrics, deltaY, outsideBounds:false, overId:sel.overId, targetShelf:sel.disallowed ? null : sel.zone, slotIndex:sel.slot, disallowed:sel.disallowed };
             dragStateRef.current = next;
             setDragState(next);
           } else {
-            const next = { ...current, deltaY, outsideBounds:false };
+            const next = { ...current, source:mode, deltaY, outsideBounds:false };
             dragStateRef.current = next;
             setDragState(next);
           }
@@ -7353,22 +9147,49 @@ window.__ModuleLoader__.load({
             if (scroller.scrollTop !== prevTop) updateDragState();
           }, 16);
         };
+        const activateDrag = (clientX) => {
+          activated = true;
+          listMotionRef.current?.suspend();
+          dragSelectionRef.current = { zone:originShelf, slot:null };
+          if (typeof document !== 'undefined') document.body?.setAttribute('data-t3i-dragging', 'true');
+          try { window.getSelection?.()?.removeAllRanges?.(); } catch {}
+          const outsideBounds = isOutsideSidebarX(clientX);
+          const next = { activeKey:originKey, source:mode, originShelf, originClientY, deltaY:computeDeltaY(), occurredAt:Date.now(), overId:originKey, targetShelf:outsideBounds ? null : originShelf, slotIndex:null, disallowed:outsideBounds, outsideBounds, metrics:null };
+          dragStateRef.current = next;
+          setDragState(next);
+          scrollEl?.addEventListener?.('scroll', onContainerScroll);
+          startAutoScroll();
+        };
 
-        const finish = (commit) => {
-          if (autoScrollTimer) { clearInterval(autoScrollTimer); autoScrollTimer = 0; }
-          scrollEl?.removeEventListener?.('scroll', onContainerScroll);
+        const detachMouseListeners = () => {
           window.removeEventListener('mousemove', onMove, true);
           window.removeEventListener('mouseup', onUp, true);
           window.removeEventListener('pointercancel', onCancel, true);
+        };
+        const detachHtml5Listeners = () => {
+          window.removeEventListener('dragover', onHtml5DragOver, true);
+          window.removeEventListener('dragend', onHtml5DragEnd, false);
+          scrollEl?.removeEventListener?.('drop', onHtml5Drop, false);
+        };
+        const finish = (commit) => {
+          if (finished) return;
+          finished = true;
+          if (autoScrollTimer) { clearInterval(autoScrollTimer); autoScrollTimer = 0; }
+          scrollEl?.removeEventListener?.('scroll', onContainerScroll);
+          detachMouseListeners();
+          detachHtml5Listeners();
           window.removeEventListener('keydown', onKey, true);
           window.removeEventListener('blur', onCancel);
           document.removeEventListener('visibilitychange', onVis);
           if (dragCleanupRef.current === cleanup) dragCleanupRef.current = null;
+          if (dragSessionRef.current === session) dragSessionRef.current = null;
           if (typeof document !== 'undefined') document.body?.removeAttribute('data-t3i-dragging');
           const snapDrag = dragStateRef.current;
           if (activated) {
             dragSuppressUntilRef.current = Date.now() + 300;
             listMotionRef.current?.release();
+          } else if (mode === 'html5') {
+            dragSuppressUntilRef.current = Math.max(dragSuppressUntilRef.current, Date.now() + 150);
           }
           dragStateRef.current = null;
           setDragState(null);
@@ -7452,17 +9273,7 @@ window.__ModuleLoader__.load({
           latestPointerYRef.current = clientY;
           if (!activated) {
             if (Math.abs(clientY - originClientY) < 6) return;
-            activated = true;
-            listMotionRef.current?.suspend();
-            dragSelectionRef.current = { zone:originShelf, slot:null };
-            if (typeof document !== 'undefined') document.body?.setAttribute('data-t3i-dragging', 'true');
-            try { window.getSelection?.()?.removeAllRanges?.(); } catch {}
-            const outsideBounds = isOutsideSidebarX(clientX);
-            const next = { activeKey:originKey, originShelf, originClientY, deltaY:computeDeltaY(), occurredAt:Date.now(), overId:originKey, targetShelf:outsideBounds ? null : originShelf, slotIndex:null, disallowed:outsideBounds, outsideBounds, metrics:null };
-            dragStateRef.current = next;
-            setDragState(next);
-            scrollEl?.addEventListener?.('scroll', onContainerScroll);
-            startAutoScroll();
+            activateDrag(clientX);
             return;
           }
           updateDragState();
@@ -7475,6 +9286,44 @@ window.__ModuleLoader__.load({
           }
           finish(true);
         };
+        const onHtml5DragOver = (event) => {
+          const hasCoords = Number.isFinite(event?.clientX) && Number.isFinite(event?.clientY) && !(event.clientX === 0 && event.clientY === 0);
+          if (hasCoords) {
+            latestClientX = event.clientX;
+            latestClientY = event.clientY;
+            latestPointerYRef.current = event.clientY;
+          }
+          const overDropZone = Boolean(event?.target?.closest?.('[data-drop-zone]'));
+          const insideScroll = !overDropZone && !isOutsideSidebarX(latestClientX) && Boolean(scrollRef.current?.contains?.(event?.target));
+          if (!insideScroll) {
+            if (activated) updateDragState(true);
+            return;
+          }
+          event.preventDefault();
+          if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+          if (!activated) {
+            if (Math.abs(latestClientY - originClientY) < 6) return;
+            activateDrag(latestClientX);
+            return;
+          }
+          updateDragState(false);
+        };
+        const onHtml5Drop = (event) => {
+          const hasCoords = Number.isFinite(event?.clientX) && Number.isFinite(event?.clientY) && !(event.clientX === 0 && event.clientY === 0);
+          if (hasCoords) {
+            latestClientX = event.clientX;
+            latestClientY = event.clientY;
+            latestPointerYRef.current = event.clientY;
+          }
+          if (event?.target?.closest?.('[data-drop-zone]') || isOutsideSidebarX(latestClientX)) return;
+          if (activated) {
+            event.preventDefault();
+            finish(true);
+          } else {
+            finish(false);
+          }
+        };
+        const onHtml5DragEnd = () => finish(false);
         const onCancel = () => finish(false);
         const onKey = (event) => {
           if (event.key !== 'Escape') return;
@@ -7484,14 +9333,69 @@ window.__ModuleLoader__.load({
         };
         const onVis = () => { if (document.visibilityState === 'hidden') finish(false); };
 
+        const attachHtml5Listeners = () => {
+          window.addEventListener('dragover', onHtml5DragOver, true);
+          window.addEventListener('dragend', onHtml5DragEnd, false);
+          scrollEl?.addEventListener?.('drop', onHtml5Drop, false);
+        };
+        const session = {
+          originKey,
+          get mode() { return mode; },
+          handoffToHtml5(dragEvent) {
+            if (finished || mode === 'html5') return;
+            mode = 'html5';
+            detachMouseListeners();
+            const hasCoords = Number.isFinite(dragEvent?.clientX) && Number.isFinite(dragEvent?.clientY) && !(dragEvent.clientX === 0 && dragEvent.clientY === 0);
+            if (hasCoords) {
+              latestClientX = dragEvent.clientX;
+              latestClientY = dragEvent.clientY;
+              latestPointerYRef.current = dragEvent.clientY;
+            }
+            if (dragStateRef.current && dragStateRef.current.activeKey === originKey) {
+              const next = { ...dragStateRef.current, source:'html5' };
+              dragStateRef.current = next;
+              setDragState(next);
+            }
+            attachHtml5Listeners();
+          },
+          endHtml5() { finish(false); },
+        };
+
         dragCleanupRef.current = cleanup;
-        window.addEventListener('mousemove', onMove, true);
-        window.addEventListener('mouseup', onUp, true);
-        window.addEventListener('pointercancel', onCancel, true);
+        dragSessionRef.current = session;
+        if (mode === 'html5') {
+          attachHtml5Listeners();
+        } else {
+          window.addEventListener('mousemove', onMove, true);
+          window.addEventListener('mouseup', onUp, true);
+          window.addEventListener('pointercancel', onCancel, true);
+        }
         window.addEventListener('keydown', onKey, true);
         window.addEventListener('blur', onCancel);
         document.addEventListener('visibilitychange', onVis);
-      },[filterOpen, batchMenu, customSnoozeCard, customSnoozeBatchCards.length, sweepState, runtime, applyDropAction]);
+      },[filterOpen, batchMenu, archiveModalOpen, projectAction, customSnoozeCard, customSnoozeBatchCards.length, sweepState, runtime, applyDropAction]);
+
+      const startDrag = React.useCallback((originCard, originShelf, downEvent) => {
+        if (downEvent.button !== 0 || downEvent.metaKey || downEvent.ctrlKey || downEvent.altKey || downEvent.shiftKey) return;
+        if (downEvent.target?.closest?.(DRAG_INTERACTIVE_SELECTOR)) return;
+        beginSidebarDrag(originCard, originShelf, downEvent, 'mouse');
+      },[beginSidebarDrag]);
+
+      const startHtml5Drag = React.useCallback((originCard, originShelf, dragEvent) => {
+        if (dragSessionRef.current?.mode === 'mouse' && dragSessionRef.current.originKey === originCard.sessionId) {
+          dragSessionRef.current.handoffToHtml5(dragEvent);
+          return;
+        }
+        beginSidebarDrag(originCard, originShelf, dragEvent, 'html5');
+      },[beginSidebarDrag]);
+
+      const endHtml5Drag = React.useCallback(() => {
+        if (dragSessionRef.current?.mode === 'html5') {
+          dragSessionRef.current.endHtml5();
+        } else {
+          dragSuppressUntilRef.current = Math.max(dragSuppressUntilRef.current, Date.now() + 150);
+        }
+      },[]);
 
       const dragProjection = React.useMemo(() => {
         if (!dragState?.metrics || dragState.disallowed) return null;
@@ -7546,7 +9450,7 @@ window.__ModuleLoader__.load({
         const cardTr = isDragging && !cardIsDragging ? dragProjection?.transforms.get(card.sessionId) : null;
         let rowStyle = undefined;
         if (cardIsDragging) {
-          if (dragState?.metrics && clampedDeltaY) rowStyle = { transform:`translate3d(0, ${clampedDeltaY}px, 0)` };
+          if (dragState?.metrics && !(dragState.source === 'html5' && dragState.outsideBounds) && clampedDeltaY) rowStyle = { transform:`translate3d(0, ${clampedDeltaY}px, 0)` };
         } else if (cardTr?.hidden) {
           rowStyle = { opacity:0, pointerEvents:'none' };
         } else if (cardTr && cardTr.y) {
@@ -7564,6 +9468,8 @@ window.__ModuleLoader__.load({
             isPeer:isDragging && !cardIsDragging,
             style:rowStyle,
             onMouseDown:startDrag,
+            onDragStart:startHtml5Drag,
+            onDragEnd:endHtml5Drag,
             shouldSuppressClick:shouldSuppressDragClick,
           },
           onBatchContextMenu:openBatchContext,
@@ -7630,10 +9536,30 @@ window.__ModuleLoader__.load({
         selectedProjects.length === 1 ? h(Monogram,{card:projectCard(selectedProjects[0])})
           : selectedProjects.length > 1 ? h('span',{className:'t3i-scope-stack'},selectedProjects.slice(0,2).map((workspace) => h(Monogram,{key:workspace.workspaceId,card:projectCard(workspace)})))
             : h(Icon,{name:'filter',size:16}));
-      if (!wide) return h('div',{className:'t3i-root'},
-        h('div',{className:'t3i-head'},
-          h(ActionButton,{icon:'inbox',label:t('expandInbox'),onClick:expandSidebar})),
-        h(ErrorToast,{toast:view.errorToast,runtime,t}));
+      if (!wide) {
+        const railUnreadCount = cards.filter((card) => !card.archived && (card.needsYou || runtime.isUnread(card))).length;
+        const railLabel = railUnreadCount > 0 ? `${t('expandInbox')} (${railUnreadCount})` : t('expandInbox');
+        const railSaAttention = somaBadge?.attention ?? 0;
+        const railSaLabel = somaPanel
+          ? (railSaAttention > 0 ? `${somaPanel.label} (${railSaAttention})` : somaPanel.label)
+          : '';
+        return h('div',{className:'t3i-root'},
+          h('div',{className:'t3i-head'},
+            h(ActionButton,{icon:'inbox',label:railLabel,className:railUnreadCount > 0 ? 't3i-rail-unread' : undefined,onClick:expandSidebar}),
+            somaPanel ? h(TooltipButton,{
+              type:'button',
+              className:`t3i-icon-button t3i-rail-sa${railSaAttention > 0 ? ' t3i-rail-sa-attention' : ''}`,
+              'aria-label':railSaLabel,
+              'aria-pressed':somaActive,
+              'aria-current':somaActive ? 'page' : undefined,
+              'data-panel-id':somaPanel.id,
+              'data-active':somaActive ? 'true' : undefined,
+              tooltip:railSaLabel,
+              tooltipSide:'right',
+              onClick:() => runtime.toggleGlobalPanel(somaPanel.id),
+            },h(FooterPanelIcon,{id:somaPanel.id,active:somaActive,renderFactorySlot})) : null),
+          h(ErrorToast,{toast:view.errorToast,runtime,t}));
+      }
       return h('div',{ref:rootRef,className:'t3i-root','data-wide':'true'},
         h('div',{ref:headRef,className:'t3i-head'},
           h('div',{className:'t3i-title-row'},
@@ -7670,27 +9596,84 @@ window.__ModuleLoader__.load({
             h('div',{className:'t3i-head-actions'},
               h('div',{ref:filterAnchorRef,className:'t3i-filter-anchor'},
               filterTrigger,
-              filterOpen ? h('div',{className:'t3i-filter-popover',role:'dialog','aria-label':t('filterWorkspace'),style:filterPlace ? {left:filterPlace.left,top:filterPlace.top,width:filterPlace.width} : undefined},
-                h('div',{className:'t3i-project-query'},
-                  h(Icon,{name:'search',size:14}),
-                  h('input',{ref:projectQueryRef,className:'t3i-project-query-input',value:projectQuery,placeholder:t('searchProjects'),'aria-label':t('searchProjects'),onChange:(event) => { setProjectQuery(event.target.value); setFilterHighlightIdx(0); }})),
-                h('div',{className:'t3i-project-options'},
-                  showAllFilterOption ? h('button',{type:'button',role:'menuitem',className:'t3i-project-option','data-selected':String(selectedIds.length === 0),'data-highlighted':activeFilterIdx === 0 ? 'true' : undefined,onMouseMove:() => { if (filterHighlightIdx !== 0) setFilterHighlightIdx(0); },onClick:() => selectFilterOption({ kind:'all' })},
-                    h('span',{className:'t3i-project-icon-wrap'},
-                      h(Icon,{name:'folder',size:16}),
-                      selectedIds.length === 0 ? h('span',{className:'t3i-project-badge','aria-hidden':true},h(Icon,{name:'check',size:9})) : null),
-                    h('span',{className:'t3i-project-option-label'},t('all'))) : null,
-                  filteredProjects.map((workspace, projectIdx) => {
-                    const optionIdx = (showAllFilterOption ? 1 : 0) + projectIdx;
-                    const selected = selectedSet.has(workspace.workspaceId);
-                    return h('button',{key:workspace.workspaceId,type:'button',role:'menuitemcheckbox','aria-checked':selected,className:'t3i-project-option','data-selected':String(selected),'data-highlighted':activeFilterIdx === optionIdx ? 'true' : undefined,onMouseMove:() => { if (filterHighlightIdx !== optionIdx) setFilterHighlightIdx(optionIdx); },onClick:(event) => selectFilterOption({ kind:'workspace', workspace }, { multi: event.shiftKey })},
+              filterOpen ? (() => {
+                const pathSuffixes = distinguishingPathSuffixes(workspaceItems);
+                return h('div',{className:'t3i-filter-popover',role:'dialog','aria-label':t('filterWorkspace'),style:filterPlace ? {left:filterPlace.left,top:filterPlace.top,width:filterPlace.width} : undefined},
+                  h('div',{className:'t3i-project-query'},
+                    h(Icon,{name:'search',size:14}),
+                    h('input',{ref:projectQueryRef,className:'t3i-project-query-input',value:projectQuery,placeholder:t('searchProjects'),'aria-label':t('searchProjects'),onChange:(event) => { setProjectQuery(event.target.value); setFilterHighlightIdx(0); }})),
+                  h('div',{className:'t3i-project-options'},
+                    showAllFilterOption ? h('button',{type:'button',role:'menuitem',className:'t3i-project-option','data-selected':String(selectedIds.length === 0),'data-highlighted':activeFilterIdx === 0 ? 'true' : undefined,onMouseMove:() => { if (filterHighlightIdx !== 0) setFilterHighlightIdx(0); },onClick:() => selectFilterOption({ kind:'all' })},
                       h('span',{className:'t3i-project-icon-wrap'},
-                        h(Monogram,{card:projectCard(workspace)}),
-                        selected ? h('span',{className:'t3i-project-badge','aria-hidden':true},h(Icon,{name:'check',size:9})) : null),
-                      h('span',{className:'t3i-project-option-label'},workspace.title ?? workspace.path ?? workspace.workspaceId));
-                  }),
-                  filteredProjects.length === 0 ? h('div',{className:'t3i-filter-empty'},t('noProjects')) : null)) : null),
-            h(ActionButton,{icon:'folderPlus',label:t('addProject'),onClick:() => { void runtime.addProject(); }}),
+                        h(Icon,{name:'folder',size:16}),
+                        selectedIds.length === 0 ? h('span',{className:'t3i-project-badge','aria-hidden':true},h(Icon,{name:'check',size:9})) : null),
+                      h('span',{className:'t3i-project-option-label'},t('all'))) : null,
+                    filteredProjects.map((workspace, projectIdx) => {
+                      const optionIdx = (showAllFilterOption ? 1 : 0) + projectIdx;
+                      const selected = selectedSet.has(workspace.workspaceId);
+                      const highlighted = activeFilterIdx === optionIdx;
+                      const displayTitle = workspaceDisplayName(workspace);
+                      const folders = workspaceFolderInfo(workspace, t, runtime.locale());
+                      const suffix = pathSuffixes.get(workspace.workspaceId);
+                      const edit = workspaceEditAction(runtime, t, workspace, displayTitle, setProjectAction);
+                      const canDelete = Boolean(runtime.canDeleteProject?.(workspace.workspaceId));
+                      return h('div',{
+                        key:workspace.workspaceId,
+                        className:'t3i-project-row',
+                        'data-workspace-id':workspace.workspaceId,
+                        'data-selected':String(selected),
+                        'data-highlighted':highlighted ? 'true' : undefined,
+                        onMouseMove:() => { if (filterHighlightIdx !== optionIdx) setFilterHighlightIdx(optionIdx); },
+                      },
+                        h('button',{
+                          type:'button',
+                          role:'menuitemcheckbox',
+                          'aria-checked':selected,
+                          className:'t3i-project-option',
+                          'data-selected':String(selected),
+                          'data-highlighted':highlighted ? 'true' : undefined,
+                          title:folders.title,
+                          onClick:(event) => selectFilterOption({ kind:'workspace', workspace }, { multi: event.shiftKey }),
+                        },
+                          h('span',{className:'t3i-project-icon-wrap'},
+                            h(Monogram,{card:projectCard(workspace)}),
+                            selected ? h('span',{className:'t3i-project-badge','aria-hidden':true},h(Icon,{name:'check',size:9})) : null),
+                          projectOptionLabel(displayTitle, suffix, folders, workspace.matchedPath)),
+                        (edit || canDelete) ? h('span',{className:'t3i-project-row-actions'},
+                          edit ? h('button',{
+                            type:'button',
+                            className:'t3i-project-row-action',
+                            'aria-label':edit.ariaLabel,
+                            title:edit.title,
+                            onClick:(event) => {
+                              event.stopPropagation();
+                              closeFilter(true);
+                              edit.open(filterTriggerRef.current);
+                            },
+                          },h(Icon,{name:'pencil',size:13})) : null,
+                          canDelete ? h('button',{
+                            type:'button',
+                            className:'t3i-project-row-action t3i-project-row-action-danger',
+                            'aria-label':resolveLocalized(t, runtime.locale(), 'deleteProjectAria', { name: displayTitle }),
+                            title:t('deleteWorkspace'),
+                            onClick:(event) => {
+                              event.stopPropagation();
+                              closeFilter(false);
+                              setProjectAction({ action:'delete', workspaceId:workspace.workspaceId, displayTitle, storedTitle:workspace.title ?? '', path:workspace.path ?? '', returnFocusEl:filterTriggerRef.current });
+                            },
+                          },h(Icon,{name:'trash',size:13})) : null) : null);
+                    }),
+                    filteredProjects.length === 0 ? h('div',{className:'t3i-filter-empty'},t('noProjects')) : null),
+                  h('div',{className:'t3i-filter-footer'},
+                    h('button',{
+                      type:'button',
+                      className:'t3i-filter-add-btn',
+                      onClick:() => { closeFilter(false); openAddProject(runtime, setProjectAction, filterTriggerRef.current); },
+                    },
+                      h(Icon,{name:'folderPlus',size:14}),
+                      h('span',{className:'t3i-project-option-label'},t('addProject')))));
+              })() : null),
+            h(ActionButton,{icon:'folderPlus',buttonRef:addProjectTriggerRef,label:t('addProject'),onClick:(event) => openAddProject(runtime, setProjectAction, event.currentTarget)}),
             h('div',{ref:newAnchorRef,className:'t3i-filter-anchor'},
               h(ActionButton,{
                 icon:'compose',
@@ -7711,16 +9694,27 @@ window.__ModuleLoader__.load({
                   runtime.startSession(selectedIds.length === 1 ? selectedIds[0] : (workspaceItems[0]?.workspaceId ?? undefined));
                 },
               }),
-              newMenuOpen ? h('div',{id:newMenuId,ref:newMenuRef,className:'t3i-new-menu',role:'menu','aria-label':t('newThreadInTitle'),style:newMenuPlace ? {left:newMenuPlace.left,top:newMenuPlace.top,width:newMenuPlace.width} : undefined},
-                h('div',{className:'t3i-new-menu-label'},t('newThreadInTitle')),
-                h('div',{className:'t3i-new-menu-list'},
-                  workspaceItems.map((workspace) => h('button',{key:workspace.workspaceId,type:'button',role:'menuitem',className:'t3i-project-option',onClick:() => { closeNewMenu(false); runtime.startSession(workspace.workspaceId); }},
-                    h(Monogram,{card:projectCard(workspace)}),
-                    h('span',{className:'t3i-project-option-label'},workspace.title ?? workspace.path ?? workspace.workspaceId))))) : null)))),
+              newMenuOpen ? (() => {
+                const pathSuffixes = distinguishingPathSuffixes(workspaceItems);
+                return h('div',{id:newMenuId,ref:newMenuRef,className:'t3i-new-menu',role:'menu','aria-label':t('newThreadInTitle'),style:newMenuPlace ? {left:newMenuPlace.left,top:newMenuPlace.top,width:newMenuPlace.width} : undefined},
+                  h('div',{className:'t3i-new-menu-label'},t('newThreadInTitle')),
+                  h('div',{className:'t3i-new-menu-list'},
+                    workspaceItems.map((workspace) => {
+                      const displayTitle = workspaceDisplayName(workspace);
+                      const suffix = pathSuffixes.get(workspace.workspaceId);
+                      const folders = workspaceFolderInfo(workspace, t, runtime.locale());
+                      return h('button',{key:workspace.workspaceId,type:'button',role:'menuitem',className:'t3i-project-option',title:folders.title,onClick:() => { closeNewMenu(false); runtime.startSession(workspace.workspaceId); }},
+                        h(Monogram,{card:projectCard(workspace)}),
+                        projectOptionLabel(displayTitle, suffix, folders));
+                    })));
+              })() : null)))),
+        somaPanel ? h(SomaFixedEntry,{panel:somaPanel,fallbackLabel:somaMatch.target.fallbackLabel,active:somaActive,badge:somaBadge,renderFactorySlot,runtime}) : null,
         h('div',{ref:scrollRef,className:'t3i-scroll',onScroll:() => { emitPreview({clear:true,fromScroll:true}); updateScrollFade(); }},
-          query ? (searchHits.length ? h('div',{id:'t3i-search-results',className:'t3i-search-list',role:'listbox','aria-label':resolveLocalized(t, runtime.locale(), 'searchResults')},
-            searchHits.map(({ card, ranges, snippet }, index) => h(SearchResultRow,{key:card.sessionId,card,query,ranges,snippet,optionId:`t3i-search-hit-${index}`,active:index === activeSearchIndex,routeActive:card.sessionId === activeSessionId,runtime,onHover:() => setSearchHighlightId(card.sessionId),t})))
-            : h('div',{className:'t3i-empty',role:'status'},t('emptySearch')))
+          query ? h(React.Fragment,null,
+            h('div',{id:'t3i-search-results',className:'t3i-search-list',role:'listbox','aria-label':resolveLocalized(t, runtime.locale(), 'searchResults'),'aria-busy':searchNotice === 'messageSearchPending'},
+              searchHits.map(({ card, ranges, snippet, snippetRanges }, index) => h(SearchResultRow,{key:card.sessionId,card,query,ranges,snippet,snippetRanges,optionId:`t3i-search-hit-${index}`,active:index === activeSearchIndex,routeActive:card.sessionId === activeSessionId,runtime,onHover:() => setSearchHighlightId(card.sessionId),t}))),
+            searchNotice || !searchHits.length
+              ? h('div',{className:'t3i-empty',role:'status'},t(searchNotice || 'emptySearch')) : null)
           : hasListContent
             ? h('ul',{ref:attachListMotionRef,className:'t3i-list',role:'presentation'},
                 isDragging ? h(DragBoundary,{key:'pinned-header',marker:'pinned-header',label:t('pinned'),target:dragTargetShelf === 'pinned',style:markerStyle('pinned-header')}) : null,
@@ -7747,7 +9741,7 @@ window.__ModuleLoader__.load({
             : (workspaceItems.length === 0
               ? h('div',{className:'t3i-empty-contextual',role:'status'},
                   h('p',null,t('noProjectsYet')),
-                  h('button',{type:'button',className:'t3i-empty-add',onClick:() => { void runtime.addProject(); }},
+                  h('button',{type:'button',className:'t3i-empty-add',onClick:(event) => openAddProject(runtime, setProjectAction, event.currentTarget)},
                     h(Icon,{name:'folderPlus',size:14}),
                     h('span',null,t('addProject'))))
               : selectedProjects.length > 1
@@ -7755,9 +9749,68 @@ window.__ModuleLoader__.load({
                 : selectedProjects.length === 1
                   ? h('div',{className:'t3i-empty-contextual',role:'status'},h('p',null,resolveLocalized(t, runtime.locale(), 'noThreadsInProject', { name: selectedProjects[0].title ?? selectedProjects[0].path ?? selectedProjects[0].workspaceId })))
                   : h('div',{className:'t3i-empty-contextual',role:'status'},h('p',null,t('noThreadsYet'))))),
-        h(InboxFooter,{undo,panelsPosition:view.panelsPosition,globalPanels:view.globalPanels,activePanelId:panel?.activePanelId ?? null,renderFactorySlot,runtime,t}),
+        h(InboxFooter,{
+          undo,
+          panelsPosition:view.panelsPosition,
+          globalPanels:footerGlobalPanels,
+          activePanelId:panel?.activePanelId ?? null,
+          renderFactorySlot,
+          hasFooterActions:view.hasFooterActions,
+          canArchive,
+          settledCount:archivableSettledCards.length,
+          archiveOpen:archiveModalOpen,
+          archiveBtnRef,
+          onOpenArchive:() => {
+            closeFilter(false);
+            closeNewMenu(false);
+            setBatchMenu(null);
+            setArchiveModalOpen(true);
+          },
+          runtime,
+          t,
+        }),
         h(ErrorToast,{toast:view.errorToast,runtime,t}),
         batchMenu ? h(BatchContextMenu,{menu:batchMenu,runtime,t,onClose:() => setBatchMenu(null)}) : null,
+        (archiveModalOpen && canArchive) ? h(BatchArchiveModal,{
+          cards:archivableSettledCards,
+          filtered:selectedIds.length > 0,
+          pendingActions:view.pendingActions,
+          locale:runtime.locale(),
+          returnFocusEl:archiveBtnRef.current,
+          t,
+          onCancel:() => setArchiveModalOpen(false),
+          onConfirm:async (chosenCards) => {
+            await runtime.archiveMany(chosenCards);
+          },
+        }) : null,
+        projectAction?.action === 'add' ? h(ProjectAddModal,{
+          runtime, workspaces:workspaceItems, returnFocusEl:projectAction.returnFocusEl,
+          setProjectAction, t, fallbackFocusRef:addProjectTriggerRef, useRemoteAccess:props.useRemoteAccess,
+        }) : null,
+        projectAction?.action === 'delete' ? h(ProjectDeleteModal,{
+          key:`delete:${projectAction.workspaceId}`,
+          target:projectAction,
+          workspaces:workspaceItems,
+          locale:runtime.locale(),
+          returnFocusEl:projectAction.returnFocusEl ?? filterTriggerRef.current,
+          t,
+          onCancel:() => setProjectAction(null),
+          onConfirm:async (workspaceId) => {
+            await runtime.deleteProject(workspaceId);
+          },
+        }) : null,
+        projectAction?.action === 'rename' ? h(ProjectRenameModal,{
+          key:`rename:${projectAction.workspaceId}`,
+          target:projectAction,
+          workspaces:workspaceItems,
+          locale:runtime.locale(),
+          returnFocusEl:projectAction.returnFocusEl ?? filterTriggerRef.current,
+          t,
+          onCancel:() => setProjectAction(null),
+          onConfirm:async (workspaceId, title) => {
+            await runtime.renameProject(workspaceId, title);
+          },
+        }) : null,
         (customSnoozeCard || customSnoozeBatchCards.length > 0) ? h(CustomSnoozeModal,{
           count:customSnoozeBatchCards.length || 1,
           locale:runtime.locale(),
@@ -7988,7 +10041,33 @@ window.__ModuleLoader__.load({
           });
           if (changed) refreshUndoNotice();
         };
+        const canAccessWorkspace = (workspaceId, action) => {
+          if (!workspaceId) return false;
+          if (action === 'delete' && typeof ctx.workspaces?.delete !== 'function') return false;
+          if (action === 'rename' && typeof ctx.uiWorkspace?.editProject !== 'function' && typeof ctx.workspaces?.rename !== 'function') return false;
+          const remoteAccess = ctx.get?.('remoteAccess') ?? ctx.remoteAccess;
+          if (typeof remoteAccess?.source === 'function') {
+            try {
+              const allowed = remoteAccess.source('workspace', workspaceId, `workspace/${action}`)?.getSnapshot?.();
+              if (typeof allowed === 'boolean') return allowed;
+            } catch { /* fallback to method availability */ }
+          }
+          return true;
+        };
+        const reconcileWorkspaceFilter = () => {
+          const snap = ctx.workspaces?.list?.getSnapshot?.();
+          if (!snap || snap.phase !== 'ready' || !Array.isArray(snap.items)) return;
+          const validIds = new Set(snap.items.map((item) => item?.workspaceId).filter(Boolean));
+          const current = store.getSnapshot();
+          const selected = current.workspaceIds?.length ? current.workspaceIds : (current.workspaceId ? [current.workspaceId] : []);
+          if (!selected.length) return;
+          const next = selected.filter((id) => validIds.has(id));
+          if (next.length !== selected.length) {
+            runtime.setWorkspaceFilter(next);
+          }
+        };
         const reconcileWorkspacePins = () => {
+          reconcileWorkspaceFilter();
           reconcilePinnedUndo();
           const curIds = readWorkspacePinnedIds();
           const curSet = new Set(curIds);
@@ -8037,6 +10116,113 @@ window.__ModuleLoader__.load({
             store.set({ viewRevision: store.getSnapshot().viewRevision + 1 });
           }
         };
+        let activeSessionStatus = null;
+        let prevHostUnread = new Map();
+        let hostStatusBaselineSeen = false;
+        const managedStatusOps = new Map();
+        const hostReadOverrides = new Map();
+        const isSessionStatusReady = (status = activeSessionStatus) => {
+          if (!status || typeof status.getSnapshot !== 'function') return false;
+          if (typeof status.readingReady?.getSnapshot === 'function') return Boolean(status.readingReady.getSnapshot());
+          return true;
+        };
+        const readHostSessionStatus = (sessionId) => {
+          if (!sessionId || !isSessionStatusReady()) return undefined;
+          try {
+            const snap = activeSessionStatus.getSnapshot();
+            return snap && typeof snap.get === 'function' ? snap.get(sessionId) : undefined;
+          } catch { return undefined; }
+        };
+        const readManagedStatusOp = (sessionId) => {
+          const op = managedStatusOps.get(sessionId);
+          if (!op) return undefined;
+          if (op.expiresAt <= Date.now()) {
+            managedStatusOps.delete(sessionId);
+            return undefined;
+          }
+          return op.unread;
+        };
+        const markManagedStatusOp = (sessionId, unread) => {
+          const op = { unread: Boolean(unread), expiresAt: Date.now() + 5000 };
+          managedStatusOps.set(sessionId, op);
+          return op;
+        };
+        const clearManagedStatusOp = (sessionId, op) => {
+          if (managedStatusOps.get(sessionId) === op) managedStatusOps.delete(sessionId);
+        };
+        const consumeManagedStatusOp = (sessionId, unread) => {
+          const op = managedStatusOps.get(sessionId);
+          if (!op) return false;
+          if (op.expiresAt <= Date.now()) {
+            managedStatusOps.delete(sessionId);
+            return false;
+          }
+          if (op.unread !== Boolean(unread)) return false;
+          managedStatusOps.delete(sessionId);
+          return true;
+        };
+        const isHostUnread = (sessionId) => {
+          if (!sessionId) return false;
+          const pending = readManagedStatusOp(sessionId);
+          if (pending !== undefined) return pending;
+          return readHostSessionStatus(sessionId)?.completionUnread === true;
+        };
+        const canMarkHostSessionStatus = (sessionId) => {
+          if (!sessionId || !activeSessionStatus || typeof activeSessionStatus.mark !== 'function') return false;
+          if (!isSessionStatusReady(activeSessionStatus)) return false;
+          const remoteAccess = ctx.get?.('remoteAccess') ?? ctx.remoteAccess;
+          if (typeof remoteAccess?.source === 'function') {
+            try {
+              const allowed = remoteAccess.source('session', sessionId, 'sessionStatus/mark')?.getSnapshot?.();
+              if (allowed === false) return false;
+            } catch { /* fallback to mark availability */ }
+          }
+          return true;
+        };
+        const syncHostSessionStatus = (sessionId, unread) => {
+          if (!canMarkHostSessionStatus(sessionId)) return;
+          const desired = Boolean(unread);
+          const pendingOp = readManagedStatusOp(sessionId);
+          const hostEntry = readHostSessionStatus(sessionId);
+          const hostUnread = hostEntry?.completionUnread === true;
+          const readingRecord = activeSessionStatus?.reading?.state?.getSnapshot?.()?.items?.[sessionId];
+          const readingUnread = Boolean(readingRecord && (readingRecord.manualUnread || readingRecord.completedTurn > readingRecord.readTurn));
+          if (desired) {
+            if (pendingOp === true || (pendingOp === undefined && hostUnread)) return;
+            hostReadOverrides.delete(sessionId);
+          } else {
+            if (pendingOp === false || (pendingOp === undefined && !hostUnread && !readingUnread)) return;
+          }
+          const op = markManagedStatusOp(sessionId, desired);
+          store.set({ statusRevision: (store.getSnapshot().statusRevision ?? 0) + 1 });
+          const onError = () => {
+            clearManagedStatusOp(sessionId, op);
+            if (active) store.set({ statusRevision: (store.getSnapshot().statusRevision ?? 0) + 1 });
+          };
+          try {
+            Promise.resolve(activeSessionStatus.mark(sessionId, desired)).catch(onError);
+          } catch {
+            onError();
+          }
+        };
+        let windowBlurred = false;
+        const isWindowActivelyViewed = () => {
+          if (windowBlurred) return false;
+          if (typeof document === 'undefined') return true;
+          if (document.visibilityState === 'hidden') return false;
+          if (typeof document.hasFocus === 'function' && !document.hasFocus()) return false;
+          return true;
+        };
+        const visitTimestampFor = (card) => Math.max(Date.now(), Number.isFinite(card?.result?.time) ? card.result.time : 0);
+        const markActiveViewedIfFocused = ({ onlyIfUnread = false } = {}) => {
+          if (!active || !isWindowActivelyViewed()) return;
+          const snapNow = store.getSnapshot();
+          if (snapNow.panelKey !== 'conversation' || !snapNow.currentSessionId) return;
+          const viewedCard = snapNow.remote?.cards?.find((item) => item.sessionId === snapNow.currentSessionId);
+          if (viewedCard?.manualUnread || isHostUnread(snapNow.currentSessionId)) return;
+          if (onlyIfUnread && (!viewedCard || !runtime.isUnread(viewedCard))) return;
+          runtime.markVisited(snapNow.currentSessionId, visitTimestampFor(viewedCard));
+        };
         const acceptSnapshot = (snapshot) => {
           const current = store.getSnapshot().remote;
           if (
@@ -8079,9 +10265,12 @@ window.__ModuleLoader__.load({
             return;
           }
           const prevToast = snapState.errorToast;
-          // Publish a visible completion and its visit together so the sidebar never renders it as Done.
-          const viewed = snapState.panelKey === 'conversation' ? cardMap.get(snapState.currentSessionId) : null;
-          const visitPatch = viewed?.newResult && !viewed.manualUnread
+          // Only auto-mark the active session visited when the user is actively viewing this window;
+          // completions arriving while DSH is unfocused/hidden remain Done until the user returns.
+          const viewed = snapState.panelKey === 'conversation' && isWindowActivelyViewed()
+            ? cardMap.get(snapState.currentSessionId)
+            : null;
+          const visitPatch = viewed?.newResult && !viewed.manualUnread && !isHostUnread(viewed.sessionId)
             ? advanceVisits(snapState.visited,[viewed.sessionId],viewed.result?.time)
             : {};
           const errorPatch = prevToast?.kind === 'refresh' ? {actionError:null,errorToast:null} : {};
@@ -8133,6 +10322,12 @@ window.__ModuleLoader__.load({
           if (raw) console.warn(`t3-inbox ${kind} failed:`, raw);
           const t = (key) => translate(runtime.locale(), key);
           const mapped = mapFriendlyError(kind, raw, t, opts);
+          const prevToast = store.getSnapshot().errorToast;
+          // Reuse existing toast id for identical active refresh errors so retries never replay toast animation.
+          if (kind === 'refresh' && prevToast?.kind === 'refresh' && prevToast.title === mapped.title && prevToast.description === mapped.description) {
+            store.set({actionError:mapped.message});
+            return;
+          }
           store.set({actionError:mapped.message,errorToast:{id:crypto.randomUUID(),kind,title:mapped.title,description:mapped.description}});
         };
         const housekeepingInFlight = new Set();
@@ -8158,6 +10353,77 @@ window.__ModuleLoader__.load({
             }
           })();
         };
+        const quietClearUnreadOnly = (sessionId, fallbackCard = null) => {
+          if (!sessionId || housekeepingInFlight.has(sessionId)) return;
+          const initial = currentCard(sessionId) ?? fallbackCard;
+          if (!initial || !initial.unreadAt) return;
+          housekeepingInFlight.add(sessionId);
+          void (async () => {
+            try {
+              let current = currentCard(sessionId) ?? initial;
+              if (needsSilentPrepare(current)) {
+                const ready = await runtime.prepare(current);
+                if (!ready) return;
+                current = currentCard(sessionId) ?? current;
+              }
+              if (current.unreadAt && current.context) {
+                await runtime.act(current,'clear-unread',{silentError:true,skipHostStatusSync:true});
+              }
+            } finally {
+              housekeepingInFlight.delete(sessionId);
+            }
+          })();
+        };
+        const reconcileSessionStatus = () => {
+          if (!active || !activeSessionStatus) return;
+          if (!isSessionStatusReady(activeSessionStatus)) {
+            hostStatusBaselineSeen = false;
+            prevHostUnread = new Map();
+            return;
+          }
+          let snap;
+          try { snap = activeSessionStatus.getSnapshot(); } catch { return; }
+          if (!snap || typeof snap.entries !== 'function') return;
+          const nextUnread = new Map();
+          for (const [id, entry] of snap.entries()) {
+            nextUnread.set(id, Boolean(entry?.completionUnread));
+          }
+          const ids = new Set([...prevHostUnread.keys(), ...nextUnread.keys()]);
+          let viewChanged = false;
+          for (const id of ids) {
+            const prev = prevHostUnread.get(id);
+            const next = nextUnread.get(id) ?? false;
+            if (prev === next && prev !== undefined) {
+              consumeManagedStatusOp(id, next);
+              continue;
+            }
+            if (next) {
+              hostReadOverrides.delete(id);
+              consumeManagedStatusOp(id, true);
+              viewChanged = true;
+            } else if (hostStatusBaselineSeen && prev === true) {
+              const wasManaged = consumeManagedStatusOp(id, false);
+              viewChanged = true;
+              if (!wasManaged) {
+                const card = currentCard(id);
+                runtime.markVisited(id, visitTimestampFor(card));
+                if (card?.unreadAt || card?.manualUnread) {
+                  hostReadOverrides.set(id, { unreadAt: card.unreadAt ?? null });
+                  quietClearUnreadOnly(id, card);
+                }
+              }
+            } else {
+              consumeManagedStatusOp(id, false);
+            }
+          }
+          prevHostUnread = nextUnread;
+          hostStatusBaselineSeen = true;
+          if (viewChanged) {
+            store.set({ statusRevision: (store.getSnapshot().statusRevision ?? 0) + 1 });
+          }
+        };
+        // Remote namespaces are separate Cordis services. Optional property access still requires inject.
+        const workspaceRemote = ctx.get?.('remote:workspace') ?? ctx.get?.('remote.workspace');
         const runtime = {
           store, shortcuts:ctx.shortcuts,
           locale:() => {
@@ -8172,6 +10438,7 @@ window.__ModuleLoader__.load({
           },
           noteWide(wide) { if (store.getSnapshot().wide !== wide) store.set({wide}); },
           changeView(patch) {
+            if (typeof patch.search === 'string') patch = { ...patch, search:searchInput(patch.search) };
             const current = store.getSnapshot();
             const searchChanged = 'search' in patch && patch.search !== current.search;
             store.set({
@@ -8196,7 +10463,7 @@ window.__ModuleLoader__.load({
             const workspacesSnap = ctx.workspaces?.list?.getSnapshot?.();
             const sessionsSnap = ctx.sessions?.list?.getSnapshot?.();
             const panelSnap = ctx.layout?.panelInfo?.getSnapshot?.();
-            const rawCards = (snap.remote?.cards ?? []).map((card) => enrichCard(card, workspacesSnap, sessionsSnap, snap.remote?.phase, pendingOverlay, runningOverlay, snap.optimisticCards));
+            const rawCards = (snap.remote?.cards ?? []).filter((card) => !isSomaPaSession(card)).map((card) => enrichCard(card, workspacesSnap, sessionsSnap, snap.remote?.phase, pendingOverlay, runningOverlay, snap.optimisticCards));
             const selectedWorkspaces = snap.workspaceIds?.length ? snap.workspaceIds : (snap.workspaceId ? [snap.workspaceId] : []);
             const workspaceSet = new Set(selectedWorkspaces);
             const matching = rawCards.filter((card) => (workspaceSet.size === 0 || workspaceSet.has(card.workspaceId)) && (!card.archived || card.needsYou));
@@ -8262,8 +10529,13 @@ window.__ModuleLoader__.load({
             let owner = null;
             const pending = current.pendingNavigation;
             if (pending && pending.signature === signature) owner = {operationId:pending.operationId,origin:pending.origin,signature,epoch};
-            // Close the previous visit at navigation time, including results still in transit.
-            const visitPatch = advanceVisits(current.visited,[current.currentSessionId,sessionId],Date.now());
+            // Close the previous visit at navigation time, including results still in transit or slight clock skew.
+            const cards = current.remote?.cards ?? [];
+            const maxResultAt = [current.currentSessionId, sessionId]
+              .map((id) => cards.find((item) => item.sessionId === id)?.result?.time)
+              .filter(Number.isFinite)
+              .reduce((acc, time) => Math.max(acc, time), 0);
+            const visitPatch = advanceVisits(current.visited,[current.currentSessionId,sessionId],Math.max(Date.now(), maxResultAt));
             store.set({panelSignature:signature,panelKey,currentSessionId:sessionId,navigationEpoch:epoch,navigationOwner:owner,pendingNavigation:null,...visitPatch});
             if (sessionId) quietOpenHousekeeping(sessionId);
           },
@@ -8273,11 +10545,23 @@ window.__ModuleLoader__.load({
             if (patch.visited) store.set(patch);
           },
           isUnread(card) {
+            if (!card) return false;
+            const sessionId = card.sessionId;
+            if (!card.archived) {
+              const pendingHost = readManagedStatusOp(sessionId);
+              if (pendingHost !== undefined) return pendingHost;
+              if (readHostSessionStatus(sessionId)?.completionUnread === true) return true;
+              const hostCleared = hostReadOverrides.get(sessionId);
+              if (hostCleared) {
+                if (card.manualUnread && (card.unreadAt == null || card.unreadAt === hostCleared.unreadAt)) return false;
+                if (!card.manualUnread) hostReadOverrides.delete(sessionId);
+              }
+            }
             if (card.manualUnread) return true;
             if (!card.newResult) return false;
             const completedAt = card.result?.time ?? card.sortAt;
             if (!Number.isFinite(completedAt)) return false;
-            return completedAt > (store.getSnapshot().visited?.[card.sessionId] ?? 0);
+            return completedAt > (store.getSnapshot().visited?.[sessionId] ?? 0);
           },
           /** Production SessionCard corner decision (Done vs relative time). */
           cardCornerMeta(card) {
@@ -8322,6 +10606,7 @@ window.__ModuleLoader__.load({
             if (!canMarkUnreadCard(card, false)) return { committed:false };
             const completedAt = card.result?.time ?? card.sortAt ?? Date.now();
             runtime.markVisited(card.sessionId, Math.max(0, completedAt - 1));
+            hostReadOverrides.delete(card.sessionId);
             return runtime.act(card,'mark-unread');
           },
           async markUnreadMany(cards) {
@@ -8329,27 +10614,36 @@ window.__ModuleLoader__.load({
             await Promise.allSettled(unique.map((card) => runtime.markUnread(card)));
           },
           openCard(card) {
-            runtime.markVisited(card.sessionId);
+            const visitAt = Math.max(Date.now(), Number.isFinite(card?.result?.time) ? card.result.time : 0);
+            runtime.markVisited(card.sessionId, visitAt);
+            syncHostSessionStatus(card.sessionId, false);
             runtime.openSession(card.sessionId);
             quietOpenHousekeeping(card.sessionId, card);
           },
           startSession(workspaceId) { store.set({pendingNavigation:null,navigationOwner:null}); ctx.uiWorkspace.startSession(workspaceId); },
           setWorkingShelfEnabled(enabled) {
             const next = Boolean(enabled);
-            try { localStorage.setItem('dsh-t3-inbox:working-shelf', next ? 'on' : 'off'); } catch {}
+            try { localStorage.setItem('dsh-t3-inbox-plus:working-shelf', next ? 'on' : 'off'); } catch {}
             store.set({ workingShelfEnabled:next, viewRevision:store.getSnapshot().viewRevision + 1 });
           },
           setTimeFormat(format) {
             const next = format === '12-hour' || format === '24-hour' ? format : 'locale';
-            try { localStorage.setItem('dsh-t3-inbox:time-format', next); } catch {}
+            try { localStorage.setItem('dsh-t3-inbox-plus:time-format', next); } catch {}
             store.set({ timeFormat:next, viewRevision:store.getSnapshot().viewRevision + 1 });
           },
-          renameSession:typeof ctx.sessions?.manager?.rename === 'function' ? async (card, title) => {
+          renameSession:(typeof ctx.sessions?.using === 'function' || typeof ctx.sessions?.manager?.rename === 'function') ? async (card, title) => {
             if (!card?.sessionId || typeof title !== 'string') return { ok:false };
             const trimmed = title.trim();
             if (!trimmed || trimmed === card.title) return { ok:true };
             try {
-              const result = await ctx.sessions.manager.rename(card.sessionId, trimmed);
+              const result = typeof ctx.sessions?.using === 'function'
+                ? await ctx.sessions.using(card.sessionId, { source:'workspaceOperation' }, (reference) => {
+                    if (typeof reference?.binding?.session?.rename !== 'function') {
+                      return { ok:false, error:new Error('Session rename is unavailable') };
+                    }
+                    return reference.binding.session.rename(trimmed);
+                  })
+                : await ctx.sessions.manager.rename(card.sessionId, trimmed);
               if (result && result.ok === false) {
                 reportError('rename', result.error ?? result.reason ?? new Error('Rename failed'));
                 return result;
@@ -8360,24 +10654,151 @@ window.__ModuleLoader__.load({
               return { ok:false, error };
             }
           } : null,
-          searchSessionContent:typeof ctx.sessions?.search === 'function' ? (query, signal) => ctx.sessions.search(query, signal) : null,
-          archiveMany:(typeof ctx.workspaces?.archiveSession === 'function' || typeof ctx.uiWorkspace?.archiveSession === 'function') ? async (cards) => {
+          searchSessionContent:contentSearch(ctx.sessions),
+          archiveMany:(typeof ctx.workspaces?.archiveSession === 'function' || typeof ctx.uiWorkspace?.archiveSession === 'function') ? async (cards, opts = {}) => {
             const archiveFn = typeof ctx.workspaces?.archiveSession === 'function'
-              ? (id, opts) => ctx.workspaces.archiveSession(id, opts)
-              : (id, opts) => ctx.uiWorkspace.archiveSession(id, opts);
-            const unique = [...new Map((cards ?? []).map((card) => [card.sessionId, card])).values()];
+              ? (id, callOpts) => ctx.workspaces.archiveSession(id, callOpts)
+              : (id, callOpts) => ctx.uiWorkspace.archiveSession(id, callOpts);
+            const unarchiveFn = typeof ctx.workspaces?.unarchiveSession === 'function'
+              ? (id) => ctx.workspaces.unarchiveSession(id)
+              : typeof ctx.uiWorkspace?.unarchiveSession === 'function'
+                ? (id) => ctx.uiWorkspace.unarchiveSession(id)
+                : null;
+            const unique = [...new Map((cards ?? []).filter((card) => card?.sessionId && !card.archived).map((card) => [card.sessionId, card])).values()];
+            if (!unique.length) return { committed:false, archivedIds:[] };
+            const blockedRunning = unique.filter((card) => card.running && !card.needsYou);
+            const eligible = unique.filter((card) => !(card.running && !card.needsYou));
+            if (!eligible.length) {
+              if (blockedRunning.length && !opts.silentError) reportError('archive', 'running', { status:'busy' });
+              return { committed:false, archivedIds:[] };
+            }
+            const snapBefore = store.getSnapshot();
+            const pendingNow = snapBefore.pendingActions ?? {};
+            const runnable = eligible.filter((card) => !pendingNow[card.sessionId]);
+            if (!runnable.length) return { committed:false, archivedIds:[] };
+            const coParkingKeys = new Set(runnable.map((card) => card.sessionId));
+            const activeOrigin = !opts.skipNavigation && snapBefore.panelKey === 'conversation' && coParkingKeys.has(snapBefore.currentSessionId)
+              ? snapBefore.currentSessionId
+              : null;
+            const originCard = activeOrigin ? runnable.find((card) => card.sessionId === activeOrigin) : null;
+            const navigation = activeOrigin ? {
+              epoch:snapBefore.navigationEpoch, viewRevision:snapBefore.viewRevision, signature:snapBefore.panelSignature, origin:activeOrigin,
+            } : null;
+            const planNext = (snapState) => {
+              const nativeWorkspaces = ctx.workspaces?.list?.getSnapshot?.();
+              if (!nativeWorkspaces) return null;
+              const workspaceIds = snapState.workspaceIds?.length ? snapState.workspaceIds : (snapState.workspaceId ? [snapState.workspaceId] : []);
+              const fallbackWorkspaceId = (workspaceIds.length === 1 ? workspaceIds[0] : undefined) || originCard?.workspaceId || undefined;
+              const sessionsSnap = ctx.sessions?.list?.getSnapshot?.();
+              const scoped = (snapState.remote?.cards ?? [])
+                .map((candidate) => enrichCard(candidate, nativeWorkspaces, sessionsSnap, snapState.remote?.phase, pendingOverlay, runningOverlay, snapState.optimisticCards))
+                .filter((candidate) => candidate && !candidate.archived && (!workspaceIds.length || workspaceIds.includes(candidate.workspaceId)));
+              const searchQ = (snapState.search || '').trim();
+              if (searchQ) {
+                const hits = searchSidebarCards(scoped, snapState.search).map((hit) => hit.card);
+                const idx = hits.findIndex((item) => item.sessionId === activeOrigin);
+                const pool = idx < 0 ? hits : [...hits.slice(idx + 1), ...hits.slice(0, idx)];
+                const chosen = pool.find((item) =>
+                  item.sessionId !== activeOrigin &&
+                  !coParkingKeys.has(item.sessionId) &&
+                  (item.pinned || (item.section !== 'settled' && item.section !== 'snoozed')) &&
+                  !(item.snoozed && !item.woke),
+                ) ?? null;
+                return { nextId:chosen?.sessionId ?? null, fallbackWorkspaceId };
+              }
+              const chosen = nextCandidate(scoped, activeOrigin, activeOrigin, coParkingKeys, {
+                workingOpen:Boolean(snapState.workingOpen),
+                workingShelfEnabled:snapState.workingShelfEnabled !== false,
+              });
+              return { nextId:chosen?.sessionId ?? null, fallbackWorkspaceId };
+            };
+            const preNavSnapshot = activeOrigin ? planNext(snapBefore) : null;
+            const nextPending = { ...pendingNow };
+            for (const card of runnable) nextPending[card.sessionId] = 1;
+            store.set({ pendingActions:nextPending });
             let firstError = null;
-            for (const card of unique) {
-              if (!card?.sessionId || card.archived) continue;
-              try {
-                const res = await archiveFn(card.sessionId, { stopActivity:true });
-                if (res && res.ok === false && !firstError) firstError = res.error ?? new Error('Archive failed');
-              } catch (error) {
-                if (!firstError) firstError = error;
+            const succeeded = [];
+            try {
+              for (const card of runnable) {
+                try {
+                  const res = await archiveFn(card.sessionId, { stopActivity:true });
+                  if (res && res.ok === false) {
+                    if (!firstError) firstError = res.error ?? new Error('Archive failed');
+                  } else {
+                    succeeded.push(card);
+                    removePinnedOrderId(card.sessionId);
+                  }
+                } catch (error) {
+                  if (!firstError) firstError = error;
+                }
+              }
+            } finally {
+              if (active) {
+                for (const card of runnable) clearPending(card.sessionId);
               }
             }
-            if (firstError) reportError('archive', firstError);
+            if (!active) return { committed:succeeded.length > 0, archivedIds:succeeded.map((c) => c.sessionId) };
+            const archivedSet = new Set(succeeded.map((card) => card.sessionId));
+            if (succeeded.length) {
+              const cur = store.getSnapshot();
+              const prunedSelected = (cur.selectedIds ?? []).filter((id) => !archivedSet.has(id));
+              if (prunedSelected.length !== (cur.selectedIds ?? []).length) {
+                store.set({ selectedIds:prunedSelected, anchorId:prunedSelected.includes(cur.anchorId) ? cur.anchorId : null });
+              }
+            }
+            const opIdsBySession = new Map(succeeded.map((card) => [card.sessionId, crypto.randomUUID()]));
+            if (activeOrigin && archivedSet.has(activeOrigin) && navigation) {
+              const latest = store.getSnapshot();
+              const validNavigation = latest.navigationCapable
+                && latest.navigationEpoch === navigation.epoch
+                && latest.viewRevision === navigation.viewRevision
+                && latest.panelSignature === navigation.signature;
+              if (validNavigation) {
+                const nativeWorkspaces = ctx.workspaces?.list?.getSnapshot?.();
+                const archivedNow = new Set(nativeWorkspaces?.archivedSessionIds ?? []);
+                const plannedCard = preNavSnapshot?.nextId ? currentCard(preNavSnapshot.nextId) : null;
+                const plannedValid = Boolean(
+                  plannedCard &&
+                  !archivedNow.has(plannedCard.sessionId) &&
+                  !archivedSet.has(plannedCard.sessionId) &&
+                  plannedCard.accessible !== false &&
+                  (plannedCard.pinned || (plannedCard.section !== 'settled' && plannedCard.section !== 'snoozed')) &&
+                  !(plannedCard.snoozed && !plannedCard.woke),
+                );
+                const fallbackPlan = !plannedValid ? planNext(latest) : null;
+                const nextId = plannedValid ? plannedCard.sessionId : (fallbackPlan?.nextId ?? null);
+                const startWorkspaceId = preNavSnapshot?.fallbackWorkspaceId ?? fallbackPlan?.fallbackWorkspaceId;
+                const signature = nextId ? `conversation:${nextId}` : 'new-session:';
+                store.set({ pendingNavigation:{ operationId:opIdsBySession.get(activeOrigin) ?? crypto.randomUUID(), origin:activeOrigin, signature } });
+                if (nextId) ctx.uiWorkspace?.openSession?.(nextId);
+                else ctx.uiWorkspace?.startSession?.(startWorkspaceId || undefined);
+              }
+            }
+            if (unarchiveFn && succeeded.length > 0) {
+              const expiresAt = Date.now() + UNDO_TTL_MS;
+              for (const card of succeeded) {
+                const opId = opIdsBySession.get(card.sessionId) ?? crypto.randomUUID();
+                pushUndo({
+                  id:opId,
+                  operationId:opId,
+                  sessionId:card.sessionId,
+                  action:'Archived',
+                  kind:'archive',
+                  cardSnapshot:card,
+                  origin:card.sessionId === activeOrigin ? activeOrigin : null,
+                  expiresAt,
+                }, { deferRefresh:true });
+              }
+              refreshUndoNotice(true);
+            }
+            if (firstError && !opts.silentError) reportError('archive', firstError);
+            return { committed:succeeded.length > 0, archivedIds:succeeded.map((c) => c.sessionId) };
           } : null,
+          async archiveSession(card, opts = {}) {
+            if (!card) return { committed:false };
+            if (typeof runtime.archiveMany === 'function') return runtime.archiveMany([card], opts);
+            return runtime.act(card, 'settle', opts);
+          },
           toggleMode(options) {
             runtime.setMode(store.getSnapshot().mode === 'inbox' ? 'native' : 'inbox',options);
           },
@@ -8385,13 +10806,17 @@ window.__ModuleLoader__.load({
             const nextMode = mode === 'native' ? 'native' : 'inbox';
             const current = store.getSnapshot();
             if (current.mode === nextMode) return;
-            try { localStorage.setItem('dsh-t3-inbox:mode', nextMode); } catch {}
+            try { localStorage.setItem('dsh-t3-inbox-plus:mode', nextMode); } catch {}
             store.set({mode:nextMode,selectedIds:[],anchorId:null,viewRevision:current.viewRevision+1,pendingNavigation:null,navigationOwner:null});
             if (restoreFocus) window.requestAnimationFrame?.(() => {
               if (!active || store.getSnapshot().mode !== nextMode) return;
-              const nativeRow = 'button.kB3qhq_panelRow:has(.t3i-sidebar-switch-icon)';
-              const controls = [nativeRow,'.kB3qhq_panelList button[aria-haspopup="menu"]','.t3i-settings-trigger'];
-              const next = controls.map((selector) => document.querySelector(selector)).find((button) => button?.getClientRects().length);
+              const nativeRow = document.querySelector('.t3i-sidebar-switch-icon')?.closest?.(`button${hostCls('panelRow')}`);
+              const controls = [
+                nativeRow,
+                document.querySelector(`${hostCls('panelList')} button[aria-haspopup="menu"]`),
+                document.querySelector('.t3i-settings-trigger'),
+              ];
+              const next = controls.find((button) => button?.getClientRects().length);
               next?.focus({preventScroll:true});
             });
           },
@@ -8446,18 +10871,22 @@ window.__ModuleLoader__.load({
             return false;
           },
           openHostSettings() {
+            const actions = runtime.settingsShellActions('open');
+            if (!actions) return false;
+            try { actions.open(); return true; }
+            catch { return false; /* The settings shell refused to open; callers fall back to the shortcut. */ }
+          },
+          // The settings shell store sits on the `sidebar.settings` occupant. DSH 0.3 moved `settings.section` from that
+          // occupant's children to the `settings.section.view` Factory, so the store's actions, not its children, identify it.
+          settingsShellActions(method) {
             try {
-              const entries = ctx.slots.entries?.('sidebar.settings') ?? [];
-              for (const entry of entries) {
-                if (!entry.children?.['settings.section'] || typeof entry.store?.create !== 'function') continue;
+              for (const entry of ctx.slots.entries?.('sidebar.settings') ?? []) {
+                if (typeof entry.store?.create !== 'function') continue;
                 const actions = entry.store.create()?.actions;
-                if (typeof actions?.open === 'function') {
-                  actions.open();
-                  return true;
-                }
+                if (typeof actions?.[method] === 'function') return actions;
               }
             } catch { /* The host may not expose the settings store. */ }
-            return false;
+            return null;
           },
           async openSettings() {
             const catalog = ctx.shortcuts?.catalog?.getSnapshot?.() ?? [];
@@ -8468,19 +10897,12 @@ window.__ModuleLoader__.load({
             return runtime.invokeShortcut('settings.open', 'settingsUnavailable');
           },
           openInboxSettings({editSnooze = false} = {}) {
-            try {
-              const entries = ctx.slots.entries?.('sidebar.settings') ?? [];
-              for (const entry of entries) {
-                if (!entry.children?.['settings.section'] || typeof entry.store?.create !== 'function') continue;
-                const actions = entry.store.create()?.actions;
-                if (typeof actions?.openSection === 'function') {
-                  actions.openSection(INBOX_SETTINGS_ID);
-                  store.set({editSnoozeShortcuts:editSnooze});
-                  return true;
-                }
-              }
-            } catch { /* The host may not expose the settings store. */ }
-            return false;
+            const actions = runtime.settingsShellActions('openSection');
+            if (!actions) return false;
+            try { actions.openSection(INBOX_SETTINGS_ID); }
+            catch { return false; /* The settings shell refused the section; the caller keeps its menu open. */ }
+            store.set({editSnoozeShortcuts:editSnooze});
+            return true;
           },
           async saveSnoozeSettings(request) {
             const generation = store.getSnapshot().remote?.generation;
@@ -8494,6 +10916,62 @@ window.__ModuleLoader__.load({
             }
             return result;
           },
+          workspacesSource: ctx.workspaces?.list ?? null,
+          environmentsSource: ctx.workspaces?.environments ?? null,
+          canRenameProject(workspaceId) { return canAccessWorkspace(workspaceId, 'rename'); },
+          canDeleteProject(workspaceId) { return canAccessWorkspace(workspaceId, 'delete'); },
+          editProject: typeof ctx.uiWorkspace?.editProject === 'function' ? (workspaceId) => {
+            if (!canAccessWorkspace(workspaceId, 'rename')) {
+              reportError('edit-project', null, { code:'workspace-edit-denied' });
+              return;
+            }
+            ctx.uiWorkspace.editProject(workspaceId);
+          } : null,
+          async renameProject(workspaceId, title) {
+            if (!canAccessWorkspace(workspaceId, 'rename')) throw new Error('Workspace rename is unavailable');
+            const trimmed = String(title ?? '').trim();
+            if (!trimmed) throw new Error('Workspace rename requires a non-blank title');
+            return await ctx.workspaces.rename(workspaceId, trimmed);
+          },
+          async deleteProject(workspaceId) {
+            if (!canAccessWorkspace(workspaceId, 'delete')) throw new Error('Workspace delete is unavailable');
+            await ctx.workspaces.delete(workspaceId);
+            const current = store.getSnapshot();
+            const selected = current.workspaceIds?.length ? current.workspaceIds : (current.workspaceId ? [current.workspaceId] : []);
+            if (selected.includes(workspaceId)) {
+              runtime.setWorkspaceFilter(selected.filter((id) => id !== workspaceId));
+            }
+            return true;
+          },
+          // The convenience create() drops `created`. Never replace an existing project’s resources.
+          projectFolders: typeof ctx.uiWorkspace?.pickDirectory === 'function'
+            && typeof ctx.workspaces?.updateEnvironment === 'function'
+            && typeof workspaceRemote?.create === 'function' ? {
+            pick: () => ctx.uiWorkspace.pickDirectory(),
+            canName: typeof ctx.workspaces.rename === 'function',
+            async create([path, ...extra], name = '') {
+              const result = await workspaceRemote.create({ path });
+              if (!result.ok) throw result.error;
+              const { workspace, created } = result.value;
+              if (created !== true) return { workspace, error:'projectExists' };
+              // The project now exists. A failed rename must not drop the other folders or trigger a second create.
+              const title = name.trim();
+              let error = null;
+              if (title && title !== workspace.title) {
+                try { await runtime.renameProject(workspace.workspaceId, title); }
+                catch { error = 'projectNameIncomplete'; }
+              }
+              if (extra.length) {
+                try {
+                  const resources = [workspace.path, ...extra].map((path) => ({ kind:'dir', path }));
+                  await ctx.workspaces.updateEnvironment(workspace.defaultEnvironmentId, resources);
+                } catch {
+                  error = error ? 'projectDetailsIncomplete' : 'projectFoldersIncomplete';
+                }
+              }
+              return error ? { workspace, created, error } : null;
+            },
+          } : null,
           async addProject() {
             if (typeof ctx.uiWorkspace?.pickDirectory === 'function' && typeof ctx.workspaces?.create === 'function') {
               try {
@@ -8524,8 +11002,7 @@ window.__ModuleLoader__.load({
                 latest.revision !== startedRevision,
               );
               if (!staleWhileWaiting) acceptSnapshot(result.value);
-              const currentSessionId = store.getSnapshot().currentSessionId;
-              if (currentSessionId) runtime.markVisited(currentSessionId);
+              markActiveViewedIfFocused();
             }
           },
           async pin(card,pinned,opts = {}) {
@@ -8602,7 +11079,7 @@ window.__ModuleLoader__.load({
             }
           },
           async act(card,kind,extra={}) {
-            const { coParkingKeys = null, skipNavigation = false, skipSync = false, batchExpiresAt = null, collectUndo = null, pinnedOrderSnapshot: passedPinnedOrderSnapshot = undefined, silentError = false, undoKind = null, wasPinned: undoWasPinned = false, unsettledAtSnapshot = undefined, beforeSnapshot = null, optimisticEntry: prebuiltOptimistic = null, deferClearOptimistic = false, deferClearPending = false, ...wireExtra } = extra;
+            const { coParkingKeys = null, skipNavigation = false, skipSync = false, skipHostStatusSync = false, batchExpiresAt = null, collectUndo = null, pinnedOrderSnapshot: passedPinnedOrderSnapshot = undefined, silentError = false, undoKind = null, wasPinned: undoWasPinned = false, unsettledAtSnapshot = undefined, beforeSnapshot = null, optimisticEntry: prebuiltOptimistic = null, deferClearOptimistic = false, deferClearPending = false, ...wireExtra } = extra;
             if (store.getSnapshot().pendingActions[card.sessionId]) return { committed:false };
             let target = card;
             if (needsSilentPrepare(target)) {
@@ -8722,12 +11199,15 @@ window.__ModuleLoader__.load({
               if (!skipSync && (!postActCard || postActCard.revision !== answer.revision)) {
                 await runtime.syncSnapshot();
               } else {
-                const currentSessionId = store.getSnapshot().currentSessionId;
-                if (currentSessionId) runtime.markVisited(currentSessionId);
+                markActiveViewedIfFocused();
               }
               if (!active || lifetime.signal.aborted) return { committed:false };
               if (!deferClearPending) clearPending(target.sessionId);
               store.set({lastAction:{operationId,kind,phase:'committed',effect:answer.effect,revision:answer.revision}});
+              if (!skipHostStatusSync) {
+                if (kind === 'mark-unread') syncHostSessionStatus(target.sessionId, true);
+                else if (kind === 'clear-unread' || kind === 'settle') syncHostSessionStatus(target.sessionId, false);
+              }
               if (kind === 'restore') invalidateUndo(card.sessionId, ['Settled']);
               else if (kind === 'wake') invalidateUndo(card.sessionId, ['Snoozed']);
               else if (answer.receipt && (kind === 'settle' || kind === 'snooze')) {
@@ -8922,7 +11402,7 @@ window.__ModuleLoader__.load({
             const nextOptimistic = { ...prevOptimistic };
             let optimisticAdded = false;
             for (const group of groups) {
-              const targetEntry = [...group].reverse().find((entry) => entry.card && entry.item.kind !== 'unpin');
+              const targetEntry = [...group].reverse().find((entry) => entry.card && entry.item.kind !== 'unpin' && entry.item.kind !== 'archive');
               if (!targetEntry) continue;
               const { item, card } = targetEntry;
               const opt = buildOptimisticCardEntry(card, 'undo', {
@@ -8957,6 +11437,23 @@ window.__ModuleLoader__.load({
                     const repinned = await runtime.pin(targetCard, true, { preservePinnedOrder:true });
                     if (repinned && Array.isArray(item.pinnedOrderSnapshot)) {
                       restoredPinnedSnapshots.push({ orderIdx, snapshot:item.pinnedOrderSnapshot });
+                    }
+                    continue;
+                  }
+                  if (item.kind === 'archive') {
+                    const unarchiveFn = typeof ctx.workspaces?.unarchiveSession === 'function'
+                      ? (id) => ctx.workspaces.unarchiveSession(id)
+                      : typeof ctx.uiWorkspace?.unarchiveSession === 'function'
+                        ? (id) => ctx.uiWorkspace.unarchiveSession(id)
+                        : null;
+                    if (unarchiveFn) {
+                      try {
+                        const res = await unarchiveFn(item.sessionId);
+                        if (res && res.ok === false) recordError(res.error ?? new Error('Unarchive failed'));
+                        else committedOutcomes.push({ sessionId:item.sessionId, revision:targetCard.revision, origin:item.origin ?? null, operationId:item.operationId });
+                      } catch (error) {
+                        recordError(error);
+                      }
                     }
                     continue;
                   }
@@ -9211,8 +11708,11 @@ window.__ModuleLoader__.load({
           }
         });
         }
-        const connect = () => {
+        let retryAttempt = 0;
+        let refreshErrorShown = false;
+        const connect = (fromRetry = false) => {
           if (!active) return;
+          if (!fromRetry) { retryAttempt = 0; refreshErrorShown = false; }
           if (retry) { clearTimeout(retry); retry = null; }
           streamController?.abort();
           const previous = store.getSnapshot().remote;
@@ -9226,18 +11726,43 @@ window.__ModuleLoader__.load({
               const initial = await inboxRemote(ctx).snapshot({},controller.signal);
               if (!initial.ok) throw initial.error;
               if (!initial.value || initial.value.schemaVersion !== 1 || !Array.isArray(initial.value.cards)) throw new Error('Invalid Inbox snapshot');
+              if (initial.value.phase === 'ready') {
+                retryAttempt = 0;
+                refreshErrorShown = false;
+              }
               if (active && !controller.signal.aborted) acceptSnapshot(initial.value);
               const stream = inboxRemote(ctx).follow({},controller.signal);
+              let streamFrames = 0;
               for await (const snapshot of stream) {
                 if (!active || controller.signal.aborted) break;
                 if (!snapshot || snapshot.schemaVersion !== 1 || !Array.isArray(snapshot.cards)) throw new Error('Invalid Inbox snapshot');
+                streamFrames += 1;
+                retryAttempt = 0;
+                refreshErrorShown = false;
                 acceptSnapshot(snapshot);
               }
-              if (active && !controller.signal.aborted) throw new Error('Inbox stream ended');
+              if (active && !controller.signal.aborted) {
+                if (streamFrames > 0) {
+                  retryAttempt = 0;
+                  retry = setTimeout(() => connect(true), 500);
+                } else {
+                  retryAttempt += 1;
+                  const delayMs = Math.min(5000, 500 * (2 ** Math.min(retryAttempt - 1, 4)));
+                  retry = setTimeout(() => connect(true), delayMs);
+                }
+              }
             } catch (error) {
               if (active && !controller.signal.aborted) {
-                reportError('refresh', error);
-                retry = setTimeout(connect,500);
+                retryAttempt += 1;
+                // Quietly back off during brief startup/reload windows; toast at most once per outage.
+                if (retryAttempt >= 4 && !refreshErrorShown) {
+                  refreshErrorShown = true;
+                  reportError('refresh', error);
+                } else if (error) {
+                  console.warn('t3-inbox refresh failed (retrying):', error);
+                }
+                const delayMs = Math.min(5000, 500 * (2 ** Math.min(retryAttempt - 1, 4)));
+                retry = setTimeout(() => connect(true), delayMs);
               }
             } finally {
               lifetime.signal.removeEventListener('abort',abort);
@@ -9308,7 +11833,7 @@ window.__ModuleLoader__.load({
               pendingFrame = 0;
               pendingMicrotask = false;
               const current = store.getSnapshot();
-              if (current.mode === 'inbox' && current.wide === true && current.sidebarAppearance.mode === 'auto') {
+              if (current.mode === 'inbox' && current.wide === true && hasUsableRemote(current) && current.sidebarAppearance.mode === 'auto') {
                 applyBackground(current.sidebarAppearance);
               }
             };
@@ -9347,12 +11872,16 @@ window.__ModuleLoader__.load({
             }
           };
           let previous;
+          let previousRemoteReady = null;
           const sync = () => {
             const current = store.getSnapshot();
+            const remoteReady = hasUsableRemote(current);
             if (previous && current.mode === previous.mode && current.wide === previous.wide &&
-              current.panelsPosition === previous.panelsPosition && current.sidebarAppearance === previous.sidebarAppearance) return;
+              current.panelsPosition === previous.panelsPosition &&
+              current.sidebarAppearance === previous.sidebarAppearance && previousRemoteReady === remoteReady) return;
             previous = current;
-            if (current.mode === 'inbox' && current.wide === true) {
+            previousRemoteReady = remoteReady;
+            if (current.mode === 'inbox' && current.wide === true && remoteReady) {
               shellRoot.setAttribute('data-t3-inbox','wide');
               shellRoot.setAttribute('data-t3-inbox-nav',current.panelsPosition === 'top' ? 'on' : 'off');
               applyBackground(current.sidebarAppearance);
@@ -9370,7 +11899,8 @@ window.__ModuleLoader__.load({
         ctx.effect(() => {
           let disposeBrowser;
           const reconcile = () => {
-            const enabled = store.getSnapshot().mode === 'inbox';
+            const current = store.getSnapshot();
+            const enabled = current.mode === 'inbox' && hasUsableRemote(current);
             if (enabled && !disposeBrowser) disposeBrowser = ctx.slots.inject('sidebar.workspaces',() => ctx.slots.register({name:'sidebar.workspaces',priority:-10,locale:NS,inject:() => ({inbox:runtime})},InboxBrowser));
             if (!enabled && disposeBrowser) { disposeBrowser(); disposeBrowser = undefined; }
           };
@@ -9378,6 +11908,75 @@ window.__ModuleLoader__.load({
           const unsubscribe = store.subscribe(reconcile);
           return () => { unsubscribe(); disposeBrowser?.(); };
         },'t3-inbox: native browser restoration');
+        ctx.effect(() => {
+          if (typeof document === 'undefined' || !document.body) return () => {};
+          let host = null;
+          let activeToastId = null;
+          let timer = null;
+          const clear = () => {
+            if (timer) { clearTimeout(timer); timer = null; }
+            activeToastId = null;
+            if (host) { host.remove(); host = null; }
+          };
+          const svgEl = (tag, attrs) => {
+            const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
+            for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
+            return el;
+          };
+          const sync = () => {
+            const current = store.getSnapshot();
+            const toast = current.mode === 'inbox' && !hasUsableRemote(current) ? current.errorToast : null;
+            if (!toast) { clear(); return; }
+            if (toast.id === activeToastId && host?.isConnected) return;
+            clear();
+            activeToastId = toast.id;
+            const t = (key) => translate(runtime.locale(), key);
+            const viewport = document.createElement('div');
+            viewport.className = 't3i-toast-viewport';
+            viewport.dataset.t3iDetachedToast = 'true';
+            const card = document.createElement('div');
+            card.className = 't3i-toast';
+            card.setAttribute('role', 'alert');
+            card.setAttribute('aria-live', 'assertive');
+            const iconWrap = document.createElement('span');
+            iconWrap.className = 't3i-toast-icon';
+            const alertSvg = svgEl('svg', { width: 16, height: 16, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': 2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' });
+            alertSvg.append(
+              svgEl('circle', { cx: 12, cy: 12, r: 10 }),
+              svgEl('line', { x1: 12, y1: 8, x2: 12, y2: 12 }),
+              svgEl('line', { x1: 12, y1: 16, x2: 12.01, y2: 16 }),
+            );
+            iconWrap.append(alertSvg);
+            const body = document.createElement('div');
+            body.className = 't3i-toast-body';
+            const title = document.createElement('div');
+            title.className = 't3i-toast-title';
+            title.textContent = toast.title ?? '';
+            body.append(title);
+            if (toast.description) {
+              const desc = document.createElement('div');
+              desc.className = 't3i-toast-desc';
+              desc.textContent = toast.description;
+              body.append(desc);
+            }
+            const close = document.createElement('button');
+            close.type = 'button';
+            close.className = 't3i-toast-close';
+            close.setAttribute('aria-label', t('dismiss'));
+            const closeSvg = svgEl('svg', { width: 14, height: 14, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': 2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' });
+            closeSvg.append(svgEl('path', { d: 'M18 6 6 18' }), svgEl('path', { d: 'm6 6 12 12' }));
+            close.append(closeSvg);
+            close.addEventListener('click', () => runtime.dismissError(toast.id));
+            card.append(iconWrap, body, close);
+            viewport.append(card);
+            document.body.append(viewport);
+            host = viewport;
+            timer = setTimeout(() => runtime.dismissError(toast.id), 6000);
+          };
+          sync();
+          const unsubscribe = store.subscribe(sync);
+          return () => { unsubscribe(); clear(); };
+        }, 't3-inbox: detached startup error toast');
         ctx.slots.inject('main',() => ctx.slots.register({name:'main',key:INBOX_PANEL_ID,locale:NS,inject:() => ({inbox:runtime})},InboxPanelLauncher));
         ctx.slots.inject('sidebar.panellist',() => {
           let mode = store.getSnapshot().mode;
@@ -9435,7 +12034,19 @@ window.__ModuleLoader__.load({
           const offLocale = typeof ctx.locale?.subscribe === 'function' ? ctx.locale.subscribe(syncGlobalPanels) : null;
           return () => { offSlots?.(); offLocale?.(); };
         },'t3-inbox: global panels');
-        ctx.on('connection/reset',connect);
+        ctx.effect(() => {
+          const syncFooterActions = () => {
+            if (!active) return;
+            const rawEntries = ctx.slots?.entriesOfSlot?.('sidebar.footer.action') ?? ctx.slots?.entries?.('sidebar.footer.action') ?? [];
+            const next = rawEntries.length > 0;
+            if (store.getSnapshot().hasFooterActions === next) return;
+            store.set({ hasFooterActions: next });
+          };
+          syncFooterActions();
+          const offSlots = typeof ctx.slots?.subscribe === 'function' ? ctx.slots.subscribe('sidebar.footer.action', syncFooterActions) : null;
+          return () => { offSlots?.(); };
+        },'t3-inbox: footer actions');
+        ctx.on('connection/reset',() => connect(false));
         ctx.effect(() => {
           if (typeof ctx.slots.onEntryError !== 'function') return;
           return ctx.slots.onEntryError((_key,registration,cause) => {
@@ -9445,7 +12056,7 @@ window.__ModuleLoader__.load({
         },'t3-inbox: own Slot errors');
         ctx.effect(() => ctx.cordisInspect.register({
           manifest:{
-            id:'T3Inbox',description:'Read the live dsh-t3-inbox view and its own rendered DOM summary.',
+            id:'T3InboxPlus',description:'Read the live dsh-t3-inbox-plus view and its own rendered DOM summary.',
             methods:[
               {name:'getViewState',description:'Return sanitized live view, snapshot, and rendering evidence.',inputSchema:{type:'object',properties:{requireRendered:{type:'boolean',description:'Only answer from a Client with a visible Inbox browser or Home.'}},additionalProperties:false},outputSchema:{description:'Sanitized live Inbox Client state.'}},
               {name:'showHoverPreview',description:'Force the ThreadHoverCard-style preview for a session (or clear). For Computer Use without a real cursor.',inputSchema:{type:'object',properties:{sessionId:{type:'string'},clear:{type:'boolean'}},additionalProperties:false},outputSchema:{description:'Whether the preview is visible after the force.'}},
@@ -9464,7 +12075,7 @@ window.__ModuleLoader__.load({
               emitPreview({sessionId});
               return {ok:true,sessionId,previewVisible:true};
             }
-            if (method !== 'getViewState') throw new Error(`Unknown T3Inbox method ${method}`);
+            if (method !== 'getViewState') throw new Error(`Unknown T3InboxPlus method ${method}`);
             const view = inspectionView(store);
             if (input?.requireRendered && !view.rendered?.roots.some((root) => root.visible) && !view.rendered?.home) throw new Error('This Client has no visible Inbox browser or Home');
             return view;
@@ -9580,7 +12191,40 @@ window.__ModuleLoader__.load({
         }
         if (typeof ctx.workspaces?.list?.subscribe === 'function') {
           prevPinnedIds = new Set(readWorkspacePinnedIds());
+          reconcileWorkspaceFilter();
           ctx.effect(() => ctx.workspaces.list.subscribe(reconcileWorkspacePins), 't3-inbox: unpin undo sync');
+        }
+        const bindSessionStatus = (scope, status) => {
+          if (!status || typeof status.getSnapshot !== 'function') return;
+          scope.effect(() => {
+            activeSessionStatus = status;
+            hostStatusBaselineSeen = false;
+            prevHostUnread = new Map();
+            const offStatus = typeof status.subscribe === 'function' ? status.subscribe(reconcileSessionStatus) : null;
+            const offReady = typeof status.readingReady?.subscribe === 'function' ? status.readingReady.subscribe(reconcileSessionStatus) : null;
+            reconcileSessionStatus();
+            return () => {
+              offStatus?.();
+              offReady?.();
+              if (activeSessionStatus === status) activeSessionStatus = null;
+              hostStatusBaselineSeen = false;
+              prevHostUnread = new Map();
+              managedStatusOps.clear();
+              hostReadOverrides.clear();
+            };
+          }, 't3-inbox: host sessionStatus sync');
+        };
+        // The Remote namespace is mounted already. Probe its separator once so Cordis
+        // versions that alias the two spellings never subscribe to session status twice.
+        const statusKey = ctx.get?.('remote:t3InboxPlus') ? 'uiSession:sessionStatus' : 'uiSession.sessionStatus';
+        if (typeof ctx.inject === 'function') {
+          ctx.inject([statusKey], (scope) => {
+            const status = scope.get?.(statusKey) ?? scope.uiSession?.sessionStatus ?? null;
+            bindSessionStatus(scope, status);
+          });
+        } else {
+          const status = ctx.get?.(statusKey) ?? ctx.uiSession?.sessionStatus ?? null;
+          bindSessionStatus(ctx, status);
         }
         ctx.effect(() => {
           const onKeyDownCapture = (event) => {
@@ -9648,6 +12292,28 @@ window.__ModuleLoader__.load({
             }
           };
         }, 't3-inbox: undo shortcut');
+        ctx.effect(() => {
+          if (typeof window === 'undefined' || typeof document === 'undefined') return () => {};
+          const markActiveOnReturn = () => markActiveViewedIfFocused({ onlyIfUnread: true });
+          const onBlur = () => { windowBlurred = true; };
+          const onFocus = () => { windowBlurred = false; markActiveOnReturn(); };
+          if (typeof window.addEventListener === 'function') {
+            window.addEventListener('blur', onBlur);
+            window.addEventListener('focus', onFocus);
+          }
+          if (typeof document.addEventListener === 'function') {
+            document.addEventListener('visibilitychange', markActiveOnReturn);
+          }
+          return () => {
+            if (typeof window.removeEventListener === 'function') {
+              window.removeEventListener('blur', onBlur);
+              window.removeEventListener('focus', onFocus);
+            }
+            if (typeof document.removeEventListener === 'function') {
+              document.removeEventListener('visibilitychange', markActiveOnReturn);
+            }
+          };
+        }, 't3-inbox: mark active visited on window focus');
         ctx.effect(() => {
           connect();
           return () => { active=false; lifetime.abort(); if (retry) clearTimeout(retry); clearTimeout(undoTimer); resetTooltipCoordinator(); };

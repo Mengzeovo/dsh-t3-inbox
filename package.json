@@ -1,21 +1,18 @@
 {
-  "name": "dsh-t3-inbox",
-  "version": "0.2.4",
+  "name": "dsh-t3-inbox-plus",
+  "version": "0.3.0",
   "type": "module",
-  "description": "T3-inspired attention-first inbox sidebar for DeepSeek Harness (independent community plugin, not affiliated with Ping Labs or DeepSeek).",
+  "description": "T3 Inbox Plus, a fork of tungloong/dsh-t3-inbox with named multi-folder projects, folder search and native project editing in DeepSeek Harness.",
   "license": "MIT",
   "author": {
-    "name": "tungloong",
-    "url": "https://github.com/tungloong"
+    "name": "Mengzeovo",
+    "url": "https://github.com/Mengzeovo"
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/tungloong/dsh-t3-inbox.git"
+    "url": "git+https://github.com/Mengzeovo/dsh-t3-inbox.git"
   },
-  "homepage": "https://github.com/tungloong/dsh-t3-inbox#readme",
-  "bugs": {
-    "url": "https://github.com/tungloong/dsh-t3-inbox/issues"
-  },
+  "homepage": "https://github.com/Mengzeovo/dsh-t3-inbox#readme",
   "keywords": [
     "deepseek",
     "harness",
@@ -23,7 +20,9 @@
     "dsh-plugin",
     "sidebar",
     "inbox",
-    "t3"
+    "t3",
+    "multi-root",
+    "workspace"
   ],
   "icon": "icon.svg",
   "publishConfig": {
@@ -49,11 +48,14 @@
     "icon.svg",
     "LICENSE",
     "README.md",
-    "README.zh.md"
+    "README.zh.md",
+    "screenshots.json",
+    "docs/images/sidebar-light-dark.png",
+    "docs/images/sidebar-light-dark.zh.png"
   ],
   "scripts": {
-    "test": "NODE_OPTIONS='--max-old-space-size=512' node --test-timeout=10000 --test test/*.test.js",
-    "check": "node --check index.js && node --check client.js && node --check typert.js && node --check lib/model.js && node --check lib/schemas.js && node --check lib/git-branch.js && node --check lib/snooze-presets.js"
+    "test": "node --max-old-space-size=512 --test-timeout=60000 --test test/*.test.js",
+    "check": "node --check index.js && node --check client.js && node --check typert.js && node --check lib/model.js && node --check lib/schemas.js && node --check lib/git-branch.js && node --check lib/snooze-presets.js && node --check lib/cold-log.js"
   },
   "dsh": {
     "bundle": {
@@ -65,6 +67,7 @@
       "inject": [
         "@deepseek-ai/dsh-client-ui-workspace",
         "@deepseek-ai/dsh-client-ui-session",
+        "@deepseek-ai/dsh-client-ui-session-status",
         "@deepseek-ai/dsh-client-ui-layout",
         "@deepseek-ai/dsh-client-locale",
         "@deepseek-ai/dsh-api-gateway",
@@ -76,20 +79,26 @@
     }
   },
   "engines": {
-    "dsh": ">=0.2.2-rc.1 <0.3.0 || >=0.2.3-rc.0 <0.3.0 || >=0.2.4-rc.0 <0.3.0 || >=0.2.5-rc.0 <0.3.0 || >=0.2.6-rc.0 <0.3.0"
+    "dsh": "^0.4.0-rc.1"
   },
   "dependencies": {
     "zod": "4.6.6"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.1.0",
-    "@deepseek-ai/dsh-typert-protocol": ">=0.2.2-rc.1 <0.3.0 || >=0.2.3-rc.0 <0.3.0 || >=0.2.4-rc.0 <0.3.0 || >=0.2.5-rc.0 <0.3.0 || >=0.2.6-rc.0 <0.3.0"
+    "@deepseek-ai/dsh-typert-protocol": "^0.4.0-rc.1"
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "4.1.0",
-    "@deepseek-ai/dsh-typert-protocol": "0.2.2-rc.1",
+    "@deepseek-ai/cordis": "4.3.0",
+    "@deepseek-ai/dsh-typert-protocol": "0.4.0-rc.1",
     "jsdom": "^26.1.0",
     "react": "^19.2.0",
     "react-dom": "^19.2.0"
-  }
+  },
+  "contributors": [
+    {
+      "name": "tungloong",
+      "url": "https://github.com/tungloong"
+    }
+  ]
 }

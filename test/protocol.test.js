@@ -8,7 +8,7 @@ const validAction = {
 };
 
 test('Host Typert manifest exposes strict unary and stream contracts', () => {
-  assert.equal(TYPERT.package, 'dsh-t3-inbox');
+  assert.equal(TYPERT.package, 'dsh-t3-inbox-plus');
   assert.equal(TYPERT.face, 'host');
   assert.equal(TYPERT.invocations.length, 6);
   const follow = TYPERT.invocations.find((item) => item.method === 'follow');
@@ -40,7 +40,7 @@ test('Client mount receives strict descriptors before any view effect runs', asy
   const plugin = definition.factory((id) => {
     if (id === 'react') return { createElement: () => null };
     if (id === 'zod') return requireZod();
-    if (id === 'dsh-t3-inbox/model') return model;
+    if (id === 'dsh-t3-inbox-plus/model') return model;
     throw new Error(`Unexpected external ${id}`);
   });
   let mounted;
@@ -49,9 +49,12 @@ test('Client mount receives strict descriptors before any view effect runs', asy
     effect: () => {}, slots: { inject: () => {} }, locale: {}, on: () => {},
   };
   await plugin.apply(ctx);
-  assert.equal(mounted.package, 'dsh-t3-inbox');
+  assert.equal(definition.id, 'dsh-t3-inbox-plus');
+  assert.equal(mounted.package, 'dsh-t3-inbox-plus');
   assert.equal(mounted.descriptors.length, 6);
   for (const descriptor of mounted.descriptors) {
+    assert.equal(descriptor.service, 't3InboxPlus');
+    assert.ok(TYPERT.invocations.some((invocation) => invocation.id === descriptor.id), descriptor.id);
     assert.equal(descriptor.parameters[0].codec.mode, 'strict');
     assert.equal(descriptor.parameters[0].strictCodec.mode, 'strict');
     assert.equal(descriptor.cancellation.parameter, 'signal');
@@ -74,7 +77,7 @@ test('Package manifest keeps DSH host packages in peerDependencies, not dependen
   assert.equal(typeof pkg.dependencies?.zod, 'string');
   assert.ok(pkg.dependencies.zod.length > 0);
   assert.equal(pkg.peerDependencies?.['@deepseek-ai/cordis'], '^4.1.0');
-  const dshRange = '>=0.2.2-rc.1 <0.3.0 || >=0.2.3-rc.0 <0.3.0 || >=0.2.4-rc.0 <0.3.0 || >=0.2.5-rc.0 <0.3.0 || >=0.2.6-rc.0 <0.3.0';
+  const dshRange = '^0.4.0-rc.1';
   assert.equal(pkg.engines?.dsh, dshRange);
   assert.equal(pkg.peerDependencies?.['@deepseek-ai/dsh-typert-protocol'], dshRange);
   assert.equal(typeof pkg.devDependencies?.['@deepseek-ai/cordis'], 'string');
@@ -83,8 +86,11 @@ test('Package manifest keeps DSH host packages in peerDependencies, not dependen
   assert.ok(pkg.devDependencies['@deepseek-ai/dsh-typert-protocol'].length > 0);
   assert.notEqual(pkg.private, true);
   assert.equal(pkg.license, 'MIT');
+  assert.equal(pkg.name, 'dsh-t3-inbox-plus');
+  assert.equal(pkg.name, TYPERT.package);
+  assert.ok(pkg.contributors.some((item) => item.name === 'tungloong'));
   assert.equal(pkg.icon, 'icon.svg');
-  assert.equal(pkg.repository?.url, 'git+https://github.com/tungloong/dsh-t3-inbox.git');
+  assert.equal(pkg.repository?.url, 'git+https://github.com/Mengzeovo/dsh-t3-inbox.git');
   assert.equal(pkg.exports?.['./package.json'], './package.json');
   assert.equal(pkg.exports?.['./cordis.patch.yml'], './cordis.patch.yml');
   assert.equal(pkg.publishConfig?.access, 'public');

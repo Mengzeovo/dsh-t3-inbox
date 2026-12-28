@@ -131,7 +131,8 @@ async function clientHarness(ids, { holdActions = false, injectSharedModel = fal
           notifySlots(options?.name);
         };
       },
-      entries: (key) => key === 'sidebar.settings' ? [{children:{'settings.section':{}},store:{create:() => ({actions:{open:() => openedSettings.push('default'),openSection:(id) => openedSettings.push(id)}})}}] : registrations.filter((entry) => entry.options?.name === key),
+      // DSH 0.3 shape: the settings shell no longer lists `settings.section` among its children (the section view Factory does).
+      entries: (key) => key === 'sidebar.settings' ? [{children:{'settings.section.icon':{kind:'list',scope:'root',inline:true}},store:{create:() => ({actions:{open:() => openedSettings.push('default'),openSection:(id) => openedSettings.push(id)}})}}] : registrations.filter((entry) => entry.options?.name === key),
       entriesOfSlot: (key) => registrations.filter((entry) => entry.options?.name === key),
       subscribe: (key, fn) => {
         let set = slotListeners.get(key);
@@ -161,7 +162,7 @@ async function clientHarness(ids, { holdActions = false, injectSharedModel = fal
     cordisInspect: { register: (provider) => { inspectProvider = provider; return () => { if (inspectProvider === provider) inspectProvider = null; }; } },
     effect(fn) { const dispose = fn(); if (typeof dispose === 'function') effects.push(dispose); return dispose; },
     on(name, fn) { eventListeners.set(name, fn); return () => eventListeners.delete(name); },
-    get: (name) => name === 'remote.t3Inbox' ? remote : undefined,
+    get: (name) => name === 'remote.t3InboxPlus' ? remote : undefined,
   };
   if (nativeMenus) {
     ctx.contextMenus = {
@@ -252,6 +253,7 @@ async function clientHarness(ids, { holdActions = false, injectSharedModel = fal
   const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
   const previousNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
   const dom = render ? new JSDOM('<!doctype html><html><head></head><body></body></html>', { url:'http://localhost/' }) : null;
+  if (dom) dom.window.document.hasFocus = () => true;
   const resolvedStorage = storage === true ? dom?.window.localStorage : storage;
   Object.defineProperty(globalThis, 'localStorage', { value: resolvedStorage, configurable: true });
   if (dom) Object.defineProperty(globalThis, 'navigator', { value:dom.window.navigator, configurable:true });
@@ -271,7 +273,7 @@ async function clientHarness(ids, { holdActions = false, injectSharedModel = fal
     if (id === 'react-dom') return { createPortal };
     if (id === 'zod') return { z };
     // Production Desktop Client ModuleLoader does not resolve package subpaths.
-    if (id === 'dsh-t3-inbox/model') {
+    if (id === 'dsh-t3-inbox-plus/model') {
       if (injectSharedModel) return sharedModel;
       throw new Error(`Cannot find module '${id}'`);
     }
@@ -548,7 +550,7 @@ test('left footer gear opens general Settings while Inbox settings manages sideb
     assert.equal(navSvg?.getAttribute('width'),'16');
     assert.equal(navSvg?.getAttribute('height'),'16');
     assert.equal(settingsHost.querySelector('.t3i-settings-title')?.textContent,'Inbox');
-    assert.equal(settingsHost.querySelector('.t3i-settings-subtitle')?.textContent,'dsh-t3-inbox');
+    assert.equal(settingsHost.querySelector('.t3i-settings-subtitle')?.textContent,'dsh-t3-inbox-plus');
     const footer = (label) => mounted.container.querySelector(`.t3i-foot button[aria-label="${label}"]`);
     const control = (label) => [...settingsHost.querySelectorAll('label')].find((el) => el.textContent === label).control;
     const change = async (input,value) => {
@@ -570,10 +572,10 @@ test('left footer gear opens general Settings while Inbox settings manages sideb
     assert.equal(shell.dataset.t3InboxBackground,'t3');
     assert.equal(control('Background').value,'auto');
     assert.deepEqual([...settingsHost.querySelectorAll('.t3i-settings-group-title')].map((heading) => heading.textContent),[
-      'Appearance & layout','Inbox behavior',
+      'Appearance & layout','Inbox behavior','Workspaces',
     ]);
     assert.deepEqual([...settingsHost.querySelectorAll('.t3i-settings-pref-title')].map((label) => label.textContent),[
-      'Sidebar view','Background','Global panels','Working section','Snooze shortcuts','Time format',
+      'Sidebar view','Background','Global panels','Working section','Snooze shortcuts','Time format','Workspace folders',
     ]);
     assert.equal(settingsHost.querySelector('.t3i-settings-view-option[aria-pressed="true"]').textContent,'Inbox View');
     assert.equal(settingsHost.querySelector('.t3i-settings-editor').hidden,true);
@@ -656,11 +658,11 @@ test('first launch uses T3 defaults, restarts preserve user preferences, and bun
     first.runtime.setTimeFormat('24-hour');
   } finally { first.dispose(); }
 
-  assert.equal(values.get('dsh-t3-inbox:mode'),'native');
-  assert.equal(values.get('dsh-t3-inbox:global-panels'),'top');
-  assert.deepEqual(JSON.parse(values.get('dsh-t3-inbox:sidebar-appearance')),{mode:'custom',light:'#f2efd9',dark:'#000000'});
-  assert.equal(values.get('dsh-t3-inbox:working-shelf'),'off');
-  assert.equal(values.get('dsh-t3-inbox:time-format'),'24-hour');
+  assert.equal(values.get('dsh-t3-inbox-plus:mode'),'native');
+  assert.equal(values.get('dsh-t3-inbox-plus:global-panels'),'top');
+  assert.deepEqual(JSON.parse(values.get('dsh-t3-inbox-plus:sidebar-appearance')),{mode:'custom',light:'#f2efd9',dark:'#000000'});
+  assert.equal(values.get('dsh-t3-inbox-plus:working-shelf'),'off');
+  assert.equal(values.get('dsh-t3-inbox-plus:time-format'),'24-hour');
 
   const restarted = await clientHarness(['a'],{render:true,storage});
   const previousAct = globalThis.IS_REACT_ACT_ENVIRONMENT;
@@ -678,14 +680,14 @@ test('first launch uses T3 defaults, restarts preserve user preferences, and bun
     assert.equal(initial.timeFormat,'24-hour');
 
     restarted.panel.set({activePanelId:'plugins'});
-    const entry = restarted.registrations.find(({options}) => options.name === 'plugins.bundle.activation' && options.key === 'dsh-t3-inbox');
+    const entry = restarted.registrations.find(({options}) => options.name === 'plugins.bundle.activation' && options.key === 'dsh-t3-inbox-plus');
     let dismissed = false;
     await act(async () => {
       root.render(React.createElement(entry.component,{...entry.options.inject(),onDismiss:() => { dismissed = true; }}));
     });
     const activated = restarted.runtime.store.getSnapshot();
     assert.equal(activated.mode,'inbox');
-    assert.equal(values.get('dsh-t3-inbox:mode'),'inbox');
+    assert.equal(values.get('dsh-t3-inbox-plus:mode'),'inbox');
     assert.equal(activated.panelsPosition,'top');
     assert.deepEqual(activated.sidebarAppearance,{mode:'custom',light:'#f2efd9',dark:'#000000'});
     assert.equal(activated.workingShelfEnabled,false);
@@ -710,9 +712,9 @@ test('first launch uses T3 defaults, restarts preserve user preferences, and bun
     assert.equal(afterT3.timeFormat,'24-hour');
   } finally { third.dispose(); }
 
-  // Legacy `dsh-t3-inbox:panels` key migrates cleanly when `dsh-t3-inbox:global-panels` is absent.
+  // Legacy `dsh-t3-inbox-plus:panels` key migrates cleanly when `dsh-t3-inbox-plus:global-panels` is absent.
   for (const [legacy, expected] of [['on', 'top'], ['off', 'footer']]) {
-    const legacyValues = new Map([['dsh-t3-inbox:panels', legacy]]);
+    const legacyValues = new Map([['dsh-t3-inbox-plus:panels', legacy]]);
     const legacyEnv = await clientHarness(['a'], {
       storage: { getItem:(key) => legacyValues.get(key) ?? null, setItem:(key,value) => legacyValues.set(key,value) },
     });
@@ -915,7 +917,7 @@ test('settings can choose either view and show Inbox preferences only in Inbox V
     await act(async () => { inbox.click(); });
     assert.equal(env.runtime.store.getSnapshot().mode,'inbox');
     assert.deepEqual([inbox,workspaces].map((button) => button.getAttribute('aria-pressed')),['true','false']);
-    assert.deepEqual(settingTitles(),['Sidebar view','Background','Global panels','Working section','Snooze shortcuts','Time format']);
+    assert.deepEqual(settingTitles(),['Sidebar view','Background','Global panels','Working section','Snooze shortcuts','Time format','Workspace folders']);
     const workingSwitch = () => [...container.querySelectorAll('label')].find((label) => label.textContent === 'Working section').control;
     await act(async () => { workingSwitch().click(); });
     const editShortcuts = [...container.querySelectorAll('button')].find((button) => button.textContent === 'Edit shortcuts');
@@ -947,9 +949,9 @@ test('snooze settings serialize rapid edits and all menu entries use the saved o
   let mounted;
   try {
     const settingsEntry = env.registrations.find((entry) => entry.options.name === 'settings.section');
-    assert.equal(settingsEntry.options.id,'t3-inbox-threads');
+    assert.equal(settingsEntry.options.id,'t3-inbox-plus-threads');
     assert.equal(env.runtime.openInboxSettings(),true);
-    assert.deepEqual(env.openedSettings,['t3-inbox-threads']);
+    assert.deepEqual(env.openedSettings,['t3-inbox-plus-threads']);
     const initial = {revision:1,presets:[],error:null};
     const snapshot = {...env.runtime.store.getSnapshot().remote,snoozeSettings:initial};
     env.host.currentSnapshot = structuredClone(snapshot);
@@ -1100,7 +1102,7 @@ test('expanding a large Settled section interpolates Show more with the host loc
       const desktopLocale = {
         snapshot:{active:locale},
         fallbackChain: (active) => [active],
-        lookup: (ns, key, chain) => ns === 'dsh-t3-inbox' ? env.dictionaries[chain[0]][key] : undefined,
+        lookup: (ns, key, chain) => ns === 'dsh-t3-inbox-plus' ? env.dictionaries[chain[0]][key] : undefined,
         translate(ns, key, params) {
           const chain = this.fallbackChain(this.snapshot.active);
           const template = this.lookup(ns, key, chain) ?? (ns !== 'common' ? this.lookup('common', key, chain) : undefined) ?? key;
@@ -1110,7 +1112,7 @@ test('expanding a large Settled section interpolates Show more with the host loc
       };
       const showMoreText = (count) => locale === 'zh' ? `再显示 ${count} 个` : `Show ${count} more`;
       env.runtime.locale = () => locale;
-      const t = (key, params) => desktopLocale.translate('dsh-t3-inbox', key, params);
+      const t = (key, params) => desktopLocale.translate('dsh-t3-inbox-plus', key, params);
       mounted = await mountBrowser(env, {t});
       await act(async () => { env.runtime.store.set({remote, settledOpen:false, workspaceId:'', workspaceIds:[]}); });
       const settledHeader = () => mounted.container.querySelector('[data-section-header="settled"] .t3i-section-title');
@@ -1328,7 +1330,7 @@ test('Snooze menus scope keyboard navigation and restore focus without opening a
     await act(async () => { document.querySelector('.t3i-snooze-menu [data-custom]').click(); });
     const edit = [...document.querySelectorAll('[role="dialog"] button')].find((button) => button.textContent?.includes('Edit snooze options'));
     await act(async () => { edit.click(); });
-    assert.deepEqual(env.openedSettings,['t3-inbox-threads']);
+    assert.deepEqual(env.openedSettings,['t3-inbox-plus-threads']);
     assert.equal(env.runtime.store.getSnapshot().editSnoozeShortcuts,true);
     assert.equal(document.querySelector('[role="dialog"]'),null);
 
@@ -1705,7 +1707,7 @@ test('a viewed completion advances the visit and a background completion shows D
     await finish(2,12,viewedCompletion);
     assert.equal(card().newResult,true);
     assert.equal(visit(),viewedCompletion);
-    assert.equal(JSON.parse(localStorage.getItem('dsh-t3-inbox:visited')).a,viewedCompletion);
+    assert.equal(JSON.parse(localStorage.getItem('dsh-t3-inbox-plus:visited')).a,viewedCompletion);
     await act(async () => { await new Promise((resolve) => setTimeout(resolve,2100)); });
     assert.equal(corner().querySelector('[data-tone="done"]'),null);
     assert.equal(corner().querySelector('.t3i-row-time')?.textContent,'now');
@@ -1794,26 +1796,31 @@ test('installed stylesheet aligns wide shell bleed, wide backgrounds, symmetric 
     assert.equal(rootRule.style.getPropertyValue('background'), '');
     assert.equal(rootRule.style.getPropertyValue('user-select'), 'none');
 
+    const hostCls = (name) => `:is([class$="_${name}"],[class*="_${name} "])`;
+    const findHostRule = (selector) => rules.find((rule) => rule.selectorText?.replaceAll(', ', ',') === selector.replaceAll(', ', ','));
+
     assert.equal(findRule('html[data-t3-inbox-background="t3"] body')?.style.getPropertyValue('--t3i-sidebar-background'), '#fafafa');
     assert.equal(findRule('html[data-t3-inbox-background="t3"] body[data-ds-dark-theme]')?.style.getPropertyValue('--t3i-sidebar-background'), '#000000');
-    const sidebarBackgroundRule = rules.find((rule) => rule.style?.getPropertyValue('background-color') === 'var(--t3i-sidebar-background)');
+    const sidebarBackgroundRule = rules.find((rule) => rule.style?.getPropertyValue('background-color') === 'var(--t3i-sidebar-background)' && rule.selectorText?.includes('.t3i-root[data-wide="true"]'));
     assert.ok(sidebarBackgroundRule?.selectorText.includes('.t3i-root[data-wide="true"]'));
     assert.ok(sidebarBackgroundRule.selectorText.includes('.kB3qhq_root'));
-    assert.ok(sidebarBackgroundRule.selectorText.includes('.kB3qhq_topStrip'));
-    assert.ok(sidebarBackgroundRule.selectorText.includes('.kB3qhq_panelList'));
+    assert.ok(sidebarBackgroundRule.selectorText.includes('.wtg9ga_root'));
+    assert.ok(sidebarBackgroundRule.selectorText.includes('.hHd-Xa_root'));
+    assert.ok(sidebarBackgroundRule.selectorText.includes('_topStrip'));
+    assert.ok(sidebarBackgroundRule.selectorText.includes('_panelList'));
     assert.ok(!sidebarBackgroundRule.selectorText.includes('="host"'));
 
-    const regionRule = findRule('html[data-t3-inbox="wide"] .kB3qhq_regionArea');
+    const regionRule = findHostRule(`html[data-t3-inbox="wide"] ${hostCls('regionArea')}`);
     assert.equal(regionRule?.style.getPropertyValue('flex'), '1');
     assert.equal(regionRule?.style.getPropertyValue('min-height'), '0');
     assert.equal(regionRule?.style.getPropertyValue('margin'), '0 calc(-1 * var(--dsh-sidebar-inline-padding, 8px)) -6px');
     assert.equal(regionRule?.style.getPropertyValue('padding'), '0');
 
-    const scrollRegionRule = findRule('html[data-t3-inbox="wide"] .kB3qhq_scrollRegion');
+    const scrollRegionRule = findHostRule(`html[data-t3-inbox="wide"] ${hostCls('scrollRegion')}`);
     assert.equal(scrollRegionRule?.style.getPropertyValue('margin'), '0 calc(-1 * var(--dsh-sidebar-inline-padding, 8px)) -6px');
     assert.equal(scrollRegionRule?.style.getPropertyValue('container-type'), 'normal');
 
-    const scrollAreaRule = findRule('html[data-t3-inbox="wide"] .kB3qhq_scrollArea');
+    const scrollAreaRule = findHostRule(`html[data-t3-inbox="wide"] ${hostCls('scrollArea')}`);
     assert.equal(scrollAreaRule?.style.getPropertyValue('display'), 'flex');
     assert.equal(scrollAreaRule?.style.getPropertyValue('flex-direction'), 'column');
     assert.equal(scrollAreaRule?.style.getPropertyValue('flex'), '1');
@@ -1821,42 +1828,43 @@ test('installed stylesheet aligns wide shell bleed, wide backgrounds, symmetric 
     assert.equal(scrollAreaRule?.style.getPropertyValue('margin'), '0');
     assert.equal(scrollAreaRule?.style.getPropertyValue('overflow'), 'hidden');
 
-    const nestedRegionRule = findRule('html[data-t3-inbox="wide"] .kB3qhq_scrollRegion .kB3qhq_regionArea');
+    const nestedRegionRule = findHostRule(`html[data-t3-inbox="wide"] ${hostCls('scrollRegion')} ${hostCls('regionArea')}`);
     assert.equal(nestedRegionRule?.style.getPropertyValue('flex'), '1');
     assert.equal(nestedRegionRule?.style.getPropertyValue('min-height'), '0');
     assert.equal(nestedRegionRule?.style.getPropertyValue('margin'), '0');
 
-    const hiddenChromeRule = rules.find((rule) => rule.selectorText?.includes('.kB3qhq_newSessionRow') && rule.selectorText?.includes('.kB3qhq_scrollFade'));
+    const hiddenChromeRule = rules.find((rule) => rule.selectorText?.includes('_newSessionRow') && rule.selectorText?.includes('_scrollFade'));
     assert.ok(hiddenChromeRule);
-    assert.equal(hiddenChromeRule.selectorText?.includes('.kB3qhq_logoRow'), false);
+    assert.equal(hiddenChromeRule.selectorText?.includes('_logoRow'), false);
     assert.equal(hiddenChromeRule.style.getPropertyValue('display'), 'none');
 
-    const topStripRule = findRule('html[data-t3-inbox="wide"] .kB3qhq_topStrip');
+    const topStripRule = findHostRule(`html[data-t3-inbox="wide"] ${hostCls('topStrip')}`);
     assert.equal(topStripRule?.style.getPropertyValue('height'), '44px');
     assert.equal(topStripRule?.style.getPropertyValue('padding'), '6px 12px 0');
 
-    const inlineLogoRule = findRule('html[data-t3-inbox="wide"] .kB3qhq_topStrip + .kB3qhq_logoRow');
+    const inlineLogoRule = findHostRule(`html[data-t3-inbox="wide"] ${hostCls('topStrip')} + ${hostCls('logoRow')}`);
     assert.equal(inlineLogoRule?.style.getPropertyValue('height'), '44px');
     assert.equal(inlineLogoRule?.style.getPropertyValue('margin'), '-44px calc(44px - var(--dsh-sidebar-inline-padding, 8px)) 0 calc(88px - var(--dsh-sidebar-inline-padding, 8px))');
     assert.equal(inlineLogoRule?.style.getPropertyValue('padding'), '6px 0 0');
 
-    const fullscreenLogoRule = findRule('html[data-t3-inbox="wide"][data-fullscreen] .kB3qhq_topStrip + .kB3qhq_logoRow');
+    const fullscreenLogoRule = findHostRule(`html[data-t3-inbox="wide"][data-fullscreen] ${hostCls('topStrip')} + ${hostCls('logoRow')}`);
     assert.equal(fullscreenLogoRule?.style.getPropertyValue('margin'), '-44px calc(12px - var(--dsh-sidebar-inline-padding, 8px)) 0 calc(48px - var(--dsh-sidebar-inline-padding, 8px))');
 
-    assert.equal(findRule('html[data-t3-inbox="wide"] .kB3qhq_logoRow .kB3qhq_brand')?.style.getPropertyValue('container-type'), 'inline-size');
-    assert.equal(findRule('html[data-t3-inbox="wide"] .kB3qhq_logoRow .kB3qhq_brandMark')?.style.getPropertyValue('display'), 'none');
-    const brandNameSvgRule = findRule('html[data-t3-inbox="wide"] .kB3qhq_logoRow .kB3qhq_brandName svg');
+    assert.equal(findHostRule(`html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('brand')}`)?.style.getPropertyValue('container-type'), 'inline-size');
+    assert.equal(findHostRule(`html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('brandMark')}`)?.style.getPropertyValue('display'), 'inline-flex');
+    const brandNameSvgRule = findHostRule(`html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('brandName')} svg`);
     assert.equal(brandNameSvgRule?.style.getPropertyValue('height'), '18px');
     assert.equal(brandNameSvgRule?.style.getPropertyValue('width'), 'auto');
     assert.equal(brandNameSvgRule?.style.getPropertyValue('overflow'), 'visible');
-    assert.equal(findRule('html[data-t3-inbox="wide"] .kB3qhq_logoRow .kB3qhq_brandName svg > rect')?.style.getPropertyValue('display'), 'none');
-    const badgeGroupRule = findRule('html[data-t3-inbox="wide"] .kB3qhq_logoRow .kB3qhq_brandName svg > g[clip-path*="badge"]');
+    assert.equal(findHostRule(`html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('brandName')} svg > rect`)?.style.getPropertyValue('display'), 'none');
+    assert.equal(findHostRule(`html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('brandName')} svg > g[clip-path*="whale"]`)?.style.getPropertyValue('display'), 'none');
+    const badgeGroupRule = findHostRule(`html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('brandName')} svg > g[clip-path*="badge"]`);
     assert.equal(badgeGroupRule?.style.getPropertyValue('clip-path'), 'none');
     assert.equal(badgeGroupRule?.style.getPropertyValue('transform-box'), 'fill-box');
     assert.equal(badgeGroupRule?.style.getPropertyValue('transform'), 'translate(-5.5px, 2.3px) scale(1.24)');
-    assert.equal(findRule('html[data-t3-inbox="wide"] .kB3qhq_logoRow .kB3qhq_brandName svg > g[clip-path*="badge"] path')?.style.getPropertyValue('fill'), 'var(--dsw-alias-label-secondary)');
-    assert.equal(findRule('html[data-t3-inbox="wide"] body[data-ds-dark-theme] .kB3qhq_logoRow .kB3qhq_brandName svg > g[clip-path*="badge"] path')?.style.getPropertyValue('fill'), 'color-mix(in srgb, var(--dsw-alias-label-primary) 58%, transparent)');
-    assert.ok(style.textContent.includes('@container (max-width: 120px) { html[data-t3-inbox="wide"] .kB3qhq_logoRow .kB3qhq_brandMark { display:inline-flex; } html[data-t3-inbox="wide"] .kB3qhq_logoRow .kB3qhq_brandName { display:none; } }'));
+    assert.equal(findHostRule(`html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('brandName')} svg > g[clip-path*="badge"] path`)?.style.getPropertyValue('fill'), 'var(--dsw-alias-label-secondary)');
+    assert.equal(findHostRule(`html[data-t3-inbox="wide"] body[data-ds-dark-theme] ${hostCls('logoRow')} ${hostCls('brandName')} svg > g[clip-path*="badge"] path`)?.style.getPropertyValue('fill'), 'color-mix(in srgb, var(--dsw-alias-label-primary) 58%, transparent)');
+    assert.ok(style.textContent.includes(`@container (max-width: 120px) { html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('brandMark')} { display:inline-flex; } html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('brandName')} { display:none; } }`));
 
     const railIconRule = findRule('.t3i-root:not([data-wide="true"]) .t3i-icon-button');
     assert.equal(railIconRule?.style.getPropertyValue('width'), '36px');
@@ -2628,9 +2636,9 @@ test('Working, Snoozed, and Settled sections default collapsed, persist in local
       mounted.container.querySelector('[data-section-header="working"] .t3i-section-title').click();
       mounted.container.querySelector('[data-section-header="snoozed"] .t3i-section-title').click();
     });
-    assert.equal(storage.getItem('dsh-t3-inbox:working-expanded'), 'true');
-    assert.equal(storage.getItem('dsh-t3-inbox:snoozed-expanded'), 'true');
-    assert.equal(storage.getItem('dsh-t3-inbox:settled-expanded'), 'false');
+    assert.equal(storage.getItem('dsh-t3-inbox-plus:working-expanded'), 'true');
+    assert.equal(storage.getItem('dsh-t3-inbox-plus:snoozed-expanded'), 'true');
+    assert.equal(storage.getItem('dsh-t3-inbox-plus:settled-expanded'), 'false');
 
     await act(async () => { mounted.root.unmount(); });
     mounted = null;
@@ -3829,8 +3837,8 @@ test('Unified sidebar drag shows elevated row, inline verb pill, 24px boundaries
       window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
     });
     assert.equal(document.body.getAttribute('data-t3i-dragging'), null);
-    assert.equal(storage.getItem('dsh-t3-inbox:pinned-order'), null);
-    assert.equal(storage.getItem('dsh-t3-inbox:order'), null);
+    assert.equal(storage.getItem('dsh-t3-inbox-plus:pinned-order'), null);
+    assert.equal(storage.getItem('dsh-t3-inbox-plus:order'), null);
 
     // Drag p1 inside Pinned keeps inline pin icon, crossing divider switches to Unpin and hides pin icon, then Escape cancels.
     const itemP1 = mounted.container.querySelector('[data-session-id="p1"]');
@@ -3860,16 +3868,16 @@ test('Unified sidebar drag shows elevated row, inline verb pill, 24px boundaries
       mounted.container.querySelector('[data-session-id="a2"] .t3i-row').click();
     });
     assert.deepEqual(env.openSessionCalls, [], 'Follow-up click right after drag release is suppressed');
-    assert.equal(storage.getItem('dsh-t3-inbox:pinned-order'), null);
-    assert.equal(storage.getItem('dsh-t3-inbox:order'), null);
+    assert.equal(storage.getItem('dsh-t3-inbox-plus:pinned-order'), null);
+    assert.equal(storage.getItem('dsh-t3-inbox-plus:order'), null);
     assert.deepEqual(
       [...mounted.container.querySelectorAll('.t3i-item[data-shelf="active"]')].map((el) => el.getAttribute('data-session-id')),
       ['a1', 'a2'],
     );
 
-    // Pin a2 above p1 via drag into Pinned: writes dsh-t3-inbox:pinned-order = ['a2', 'p1'], orders Pinned DOM,
+    // Pin a2 above p1 via drag into Pinned: writes dsh-t3-inbox-plus:pinned-order = ['a2', 'p1'], orders Pinned DOM,
     // unpinning removes 'a2' from storage, and Undo restores pin + order.
-    storage.setItem('dsh-t3-inbox:order', JSON.stringify(['legacy']));
+    storage.setItem('dsh-t3-inbox-plus:order', JSON.stringify(['legacy']));
     await act(async () => {
       mounted.container.querySelector('[data-session-id="a2"]').dispatchEvent(new window.MouseEvent('mousedown', { button: 0, clientX: 40, clientY: 160, bubbles: true }));
       window.dispatchEvent(new window.MouseEvent('mousemove', { clientX: 40, clientY: 10, bubbles: true }));
@@ -3877,8 +3885,8 @@ test('Unified sidebar drag shows elevated row, inline verb pill, 24px boundaries
     await act(async () => {
       window.dispatchEvent(new window.MouseEvent('mouseup', { clientX: 40, clientY: 10, bubbles: true }));
     });
-    assert.equal(storage.getItem('dsh-t3-inbox:order'), null, 'legacy dsh-t3-inbox:order is cleaned up');
-    assert.deepEqual(JSON.parse(storage.getItem('dsh-t3-inbox:pinned-order')), ['a2', 'p1']);
+    assert.equal(storage.getItem('dsh-t3-inbox-plus:order'), null, 'legacy dsh-t3-inbox-plus:order is cleaned up');
+    assert.deepEqual(JSON.parse(storage.getItem('dsh-t3-inbox-plus:pinned-order')), ['a2', 'p1']);
     await act(async () => {
       const nextSnap = structuredClone(snap);
       nextSnap.cards = [
@@ -3898,9 +3906,9 @@ test('Unified sidebar drag shows elevated row, inline verb pill, 24px boundaries
       const cardA2 = env.runtime.store.getSnapshot().remote.cards.find((c) => c.sessionId === 'a2');
       await env.runtime.pin({ ...cardA2, pinned: true }, false);
     });
-    assert.deepEqual(JSON.parse(storage.getItem('dsh-t3-inbox:pinned-order')), ['p1']);
+    assert.deepEqual(JSON.parse(storage.getItem('dsh-t3-inbox-plus:pinned-order')), ['p1']);
     await act(async () => { env.runtime.undoLatest(); });
-    assert.deepEqual(JSON.parse(storage.getItem('dsh-t3-inbox:pinned-order')), ['a2', 'p1']);
+    assert.deepEqual(JSON.parse(storage.getItem('dsh-t3-inbox-plus:pinned-order')), ['a2', 'p1']);
     await act(async () => {
       env.workspaces.set({ items: [], pinnedSessionIds: ['p1'], archivedSessionIds: [] });
       env.emitSnapshot(snap);
@@ -4243,7 +4251,7 @@ test('Audit P0+P1 fixes: top-of-Pinned placement, Pin promotion, Settled Mark un
       await env.runtime.pin(env.runtime.store.getSnapshot().remote.cards.find((c) => c.sessionId === 's1'), true);
       await new Promise((resolve) => setImmediate(resolve));
     });
-    assert.deepEqual(JSON.parse(storage.getItem('dsh-t3-inbox:pinned-order')), ['s1', 'p1']);
+    assert.deepEqual(JSON.parse(storage.getItem('dsh-t3-inbox-plus:pinned-order')), ['s1', 'p1']);
     assert.equal(item('s1').getAttribute('data-variant'), 'card');
     assert.equal(env.runtime.store.getSnapshot().remote.cards.find((c) => c.sessionId === 's1')?.section, 'active');
     assert.deepEqual(
@@ -4387,7 +4395,7 @@ test('Audit P0+P1 fixes: top-of-Pinned placement, Pin promotion, Settled Mark un
       await new Promise((resolve) => setImmediate(resolve));
     });
     assert.equal(remotePinCalls, 1, 'external pin of Settled card triggers host pin promotion');
-    assert.deepEqual(JSON.parse(storage.getItem('dsh-t3-inbox:pinned-order')), ['s1', 'p1']);
+    assert.deepEqual(JSON.parse(storage.getItem('dsh-t3-inbox-plus:pinned-order')), ['s1', 'p1']);
     assert.deepEqual(
       [...mounted.container.querySelectorAll('.t3i-item[data-shelf="pinned"]')].map((el) => el.getAttribute('data-session-id')),
       ['s1', 'p1'],
@@ -4400,7 +4408,7 @@ test('Audit P0+P1 fixes: top-of-Pinned placement, Pin promotion, Settled Mark un
       env.workspaces.set({ ...cur, pinnedSessionIds: cur.pinnedSessionIds.filter((id) => id !== 's1') });
       await new Promise((resolve) => setImmediate(resolve));
     });
-    assert.deepEqual(JSON.parse(storage.getItem('dsh-t3-inbox:pinned-order')), ['p1']);
+    assert.deepEqual(JSON.parse(storage.getItem('dsh-t3-inbox-plus:pinned-order')), ['p1']);
     assert.ok(mounted.container.querySelector('.t3i-item[data-shelf="active"][data-session-id="s1"]'), 'unpinning previously Settled external pin stays in Active');
     assert.equal(Boolean(mounted.container.querySelector('.t3i-item[data-shelf="settled"][data-session-id="s1"]')), false);
   } finally {
@@ -4559,7 +4567,7 @@ test('P2 parity: accent and hit CSS, comma aria-label, project filter badge+keyb
 
     // 7. SnoozeSettingsSection zh localization (with t prop) + whenLabel disambiguation on collision.
     const { createRoot } = await import('react-dom/client');
-    const snoozeSection = env.registrations.find((entry) => entry.options?.id === 't3-inbox-threads')?.component;
+    const snoozeSection = env.registrations.find((entry) => entry.options?.id === 't3-inbox-plus-threads')?.component;
     assert.ok(snoozeSection);
     const zhContainer = document.createElement('div');
     document.body.append(zhContainer);
@@ -4581,7 +4589,7 @@ test('P2 parity: accent and hit CSS, comma aria-label, project filter badge+keyb
     await act(async () => { env.emitSnapshot(collisionSnap); });
     await act(async () => { zhRoot.render(React.createElement(snoozeSection, { inbox: env.runtime, t: zhT })); });
     assert.deepEqual([...zhContainer.querySelectorAll('.t3i-settings-pref-title')].map((label) => label.textContent),[
-      '侧栏视图','背景','全局面板','运行中分组','暂缓快捷选项','时间格式',
+      '侧栏视图','背景','全局面板','运行中分组','暂缓快捷选项','时间格式','工作区文件夹',
     ]);
     assert.deepEqual([...zhContainer.querySelectorAll('.t3i-settings-view-option')].map((button) => button.textContent),[
       '收件箱视图','工作区视图',
@@ -4769,7 +4777,7 @@ test('P3-A parity: worktree icon, Waiting status, F2/dblclick rename, full-text 
 
     // 5. Settings Behavior ("Working section" off -> folds w1 into Active) & Display ("Time format").
     const { createRoot } = await import('react-dom/client');
-    const snoozeSection = env.registrations.find((entry) => entry.options?.id === 't3-inbox-threads')?.component;
+    const snoozeSection = env.registrations.find((entry) => entry.options?.id === 't3-inbox-plus-threads')?.component;
     settingsHost = document.createElement('div');
     document.body.append(settingsHost);
     settingsRoot = createRoot(settingsHost);
@@ -5973,7 +5981,7 @@ test('footer global panels render host icons, filter own switch, toggle active p
     const moreMenu = () => mounted.container.querySelector('.t3i-foot-panels-menu');
     const footerAllButtons = () => [...mounted.container.querySelectorAll('.t3i-foot > button, .t3i-foot > .t3i-filter-anchor > button')];
 
-    // 1. Default 'footer' mode hides top host panelList, filters out own 't3-inbox' switch, sorts by order, and renders factory icons.
+    // 1. Default 'footer' mode hides top host panelList, filters out own 't3-inbox-plus' switch, sorts by order, and renders factory icons.
     assert.equal(document.documentElement.getAttribute('data-t3-inbox-nav'), 'off');
     assert.equal(window.getComputedStyle(hostPanelsEl).display, 'none');
     assert.deepEqual(
@@ -5984,7 +5992,7 @@ test('footer global panels render host icons, filter own switch, toggle active p
       footerPanels().map((btn) => btn.getAttribute('aria-label')),
       ['Plugins', 'Automation tasks'],
     );
-    assert.equal(Boolean(mounted.container.querySelector('.t3i-foot-panel[data-panel-id="t3-inbox"]')), false);
+    assert.equal(Boolean(mounted.container.querySelector('.t3i-foot-panel[data-panel-id="t3-inbox-plus"]')), false);
     assert.equal(Boolean(moreBtn()), false);
     assert.equal(
       footerPanels().every((btn) => Boolean(btn.querySelector(`.t3i-foot-panel-glyph svg[data-host-icon="${btn.getAttribute('data-panel-id')}"]`))),
@@ -6630,6 +6638,122 @@ test('batch review regressions: same-session undo, syncSnapshot failure toleranc
       { sessionId: 'a1', targetOperationId: 'op-step-1', skipSync: true, deferClearPending: true },
     ]);
   } finally {
+    if (mounted) await act(async () => { mounted.root.unmount(); });
+    globalThis.IS_REACT_ACT_ENVIRONMENT = oldActEnvironment;
+    env.dispose();
+  }
+});
+
+test('hash-agnostic sidebar shell rules, detached startup error toast, focus-aware unread, clock-skew openCard, and refresh toast dedup work cleanly', async () => {
+  const env = await clientHarness(['a', 'b'], { render: true, storage: true });
+  const oldActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  let mounted;
+  const originalWarn = console.warn;
+  console.warn = () => {};
+  const probes = [];
+  try {
+    mounted = await mountBrowser(env, { t: enTranslator(env) });
+
+    // 1. Hash-agnostic sidebar shell rules match .kB3qhq_*, .wtg9ga_*, .hHd-Xa_*, and any future hash without prefix collisions.
+    const styleText = document.querySelector('style[data-t3-inbox]')?.textContent ?? '';
+    assert.ok(styleText.includes('.t3i-unread-dot'));
+    assert.ok(styleText.includes('.t3i-rail-unread::after'));
+    for (const prefix of ['kB3qhq', 'wtg9ga', 'hHd-Xa', 'z9Q1a2']) {
+      const wrap = document.createElement('div');
+      wrap.className = `${prefix}_root extra-class`;
+      const logoRow = document.createElement('div');
+      logoRow.className = `${prefix}_logoRow`;
+      const brandMark = document.createElement('span');
+      brandMark.className = `${prefix}_brandMark`;
+      const brandIdentity = document.createElement('span');
+      brandIdentity.className = `${prefix}_brandIdentity`;
+      const brandName = document.createElement('span');
+      brandName.className = `${prefix}_brandName`;
+      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      const whaleGroup = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+      whaleGroup.setAttribute('clip-path', 'url(#dsh-wordmark-whale-clip)');
+      svg.append(whaleGroup);
+      brandName.append(svg);
+      logoRow.append(brandMark, brandIdentity, brandName);
+      const newSessionRow = document.createElement('div');
+      newSessionRow.className = `${prefix}_newSessionRow`;
+      const regionArea = document.createElement('div');
+      regionArea.className = `${prefix}_regionArea`;
+      wrap.append(logoRow, newSessionRow, regionArea);
+      document.body.append(wrap);
+      probes.push(wrap);
+
+      assert.equal(window.getComputedStyle(newSessionRow).display, 'none', `${prefix}_newSessionRow hidden in wide inbox`);
+      assert.equal(window.getComputedStyle(regionArea).minHeight, '0', `${prefix}_regionArea flex sizing applied`);
+      assert.equal(window.getComputedStyle(brandMark).display, 'inline-flex', `${prefix}_brandMark visible`);
+      assert.equal(window.getComputedStyle(brandIdentity).containerType, '', `${prefix}_brandIdentity must not match _brand`);
+      assert.equal(window.getComputedStyle(whaleGroup).display, 'none', `${prefix} embedded wordmark whale hidden`);
+    }
+
+    // 2. While snapshot is phase:'building' with no cards, host shell takeover stays inactive so native sidebar remains visible,
+    //    and startup refresh errors still surface via a detached alert toast until recovery.
+    const readyRemote = structuredClone(env.runtime.store.getSnapshot().remote);
+    await act(async () => {
+      env.runtime.store.set({ remote: { ...readyRemote, phase: 'building', cards: [] } });
+    });
+    assert.equal(document.documentElement.getAttribute('data-t3-inbox'), null);
+    assert.equal(Boolean(document.querySelector('[data-t3i-detached-toast="true"]')), false);
+    await act(async () => {
+      env.runtime.reportError('refresh', new Error('startup outage'));
+    });
+    const detachedToastText = document.querySelector('[data-t3i-detached-toast="true"] .t3i-toast[role="alert"]')?.textContent ?? '';
+    assert.match(detachedToastText, /Unable to refresh threads|暂时无法刷新会话/);
+    await act(async () => {
+      env.runtime.store.set({ remote: readyRemote, errorToast: null, actionError: null });
+    });
+    assert.equal(document.documentElement.getAttribute('data-t3-inbox'), 'wide');
+    assert.equal(Boolean(document.querySelector('[data-t3i-detached-toast="true"]')), false);
+
+    // 3. Blurred act(skipSync) must not mark active session visited; completions arriving while blurred stay Done until focus returns.
+    const cardA = () => env.runtime.store.getSnapshot().remote.cards.find((c) => c.sessionId === 'a');
+    window.dispatchEvent(new window.Event('blur'));
+    await act(async () => {
+      env.runtime.store.set({ visited: {} });
+    });
+    const cardBForAct = env.runtime.store.getSnapshot().remote.cards.find((c) => c.sessionId === 'b');
+    await act(async () => {
+      await env.runtime.act(cardBForAct, 'settle', { skipSync: true });
+    });
+    assert.equal(env.runtime.store.getSnapshot().visited?.a, undefined, 'blurred act(skipSync) must not mark active session visited');
+    const futureTime = Date.now() + 60_000;
+    const snapWithNewA = structuredClone(env.runtime.store.getSnapshot().remote);
+    const targetA = snapWithNewA.cards.find((c) => c.sessionId === 'a');
+    targetA.newResult = true;
+    targetA.result = { seq: 99, time: futureTime, reason: { kind: 'completed' } };
+    snapWithNewA.revision += 1;
+    await act(async () => {
+      env.emitSnapshot(snapWithNewA);
+      await new Promise((resolve) => setImmediate(resolve));
+    });
+    assert.equal(env.runtime.isUnread(cardA()), true, 'blurred window preserves Done on active session');
+    await act(async () => {
+      window.dispatchEvent(new window.Event('focus'));
+    });
+    assert.equal(env.runtime.isUnread(cardA()), false, 'returning focus clears Done even when result.time is ahead of Date.now()');
+
+    // 4. openCard clears unread even when server result.time is slightly ahead of local Date.now().
+    const cardB = env.runtime.store.getSnapshot().remote.cards.find((c) => c.sessionId === 'b');
+    const skewedB = { ...cardB, newResult: true, result: { seq: 100, time: Date.now() + 30_000, reason: { kind: 'completed' } } };
+    await act(async () => {
+      env.runtime.openCard(skewedB);
+    });
+    assert.equal(env.runtime.isUnread(skewedB), false);
+
+    // 5. Identical refresh errors reuse existing errorToast.id instead of replaying toast animation.
+    await act(async () => { env.runtime.reportError('refresh', new Error('first failure')); });
+    const firstId = env.runtime.store.getSnapshot().errorToast?.id;
+    assert.ok(firstId);
+    await act(async () => { env.runtime.reportError('refresh', new Error('second failure')); });
+    assert.equal(env.runtime.store.getSnapshot().errorToast?.id, firstId);
+  } finally {
+    for (const node of probes) node.remove();
+    console.warn = originalWarn;
     if (mounted) await act(async () => { mounted.root.unmount(); });
     globalThis.IS_REACT_ACT_ENVIRONMENT = oldActEnvironment;
     env.dispose();

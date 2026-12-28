@@ -1,4 +1,4 @@
-import { randomUUID, createHmac, timingSafeEqual } from 'node:crypto';
+import { randomUUID, createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { Service } from '@deepseek-ai/cordis';
 import { RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol';
 import {
@@ -6,13 +6,14 @@ import {
   isApprovalQuestionIntent, PROJECTION_VERSION,
 } from './lib/model.js';
 import { readGitInfo } from './lib/git-branch.js';
+import { readColdSession, listCatalogDescendants, sessionLogPath, sessionRootOf, releaseColdLogDecoder } from './lib/cold-log.js';
 import { progress, record as recordSchema } from './lib/schemas.js';
 import { z } from 'zod';
 import { DEFAULT_PRESETS, presetsSchema } from './lib/snooze-presets.js';
 import { TYPERT } from './typert.js';
 
-const DOMAIN = 'dsh_t3_inbox';
-const SETTINGS_DOMAIN = 'dsh_t3_inbox_settings';
+const DOMAIN = 'dsh_t3_inbox_plus';
+const SETTINGS_DOMAIN = 'dsh_t3_inbox_plus_settings';
 const settingsRecord = z.strictObject({revision:z.number().int().nonnegative(),presets:presetsSchema});
 const PROJECTION_KEY = 't3' + 'Inbox' + 'Progress';
 const CONTEXT_TTL = 10 * 60 * 1000;
@@ -25,6 +26,15 @@ const EMPTY_SNAPSHOT = {
   cards: [], receipts: [],
   capabilities: { pendingIdentity: false, durableTree: true, awaitedWork: false },
 };
+const SOMA_PA_ID_PREFIXES = ['soma-pa-', 'superagent-pa-'];
+const SOMA_PA_CWD_RE = /(?:^|[\\/])(?:soma[\\/]soma-pa|superagent[\\/]superagent-pa)(?:[\\/]?)$/i;
+function isSomaPaSession(item) {
+  if (!item || typeof item !== 'object') return false;
+  const id = typeof item.sessionId === 'string' ? item.sessionId : '';
+  if (SOMA_PA_ID_PREFIXES.some((prefix) => id.startsWith(prefix))) return true;
+  const cwd = typeof item.cwd === 'string' ? item.cwd : '';
+  return Boolean(cwd && SOMA_PA_CWD_RE.test(cwd));
+}
 
 function clone(value) { return value === undefined ? undefined : structuredClone(value); }
 function finiteEpochMs(value) {
@@ -45,7 +55,28 @@ function stable(value) {
   if (value && typeof value === 'object') return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${stable(value[key])}`).join(',')}}`;
   return JSON.stringify(value);
 }
-function hash(value) { return createHmac('sha256', 'dsh-t3-inbox-content').update(stable(value)).digest('base64url'); }
+function hash(value) { return createHmac('sha256', 'dsh-t3-inbox-plus-content').update(stable(value)).digest('base64url'); }
+const cardDigestCache = new WeakMap();
+function cardDigest(card) {
+  if (!card || typeof card !== 'object') return createHash('sha256').update(String(stable(card))).digest('base64url');
+  let cached = cardDigestCache.get(card);
+  if (!cached) {
+    cached = createHash('sha256').update(stable(card)).digest('base64url');
+    cardDigestCache.set(card, cached);
+  }
+  return cached;
+}
+function snapshotSignature(nextBase) {
+  const { cards = [], revision: _revision, ...rest } = nextBase;
+  const hasher = createHash('sha256');
+  hasher.update(stable(rest));
+  hasher.update('\n');
+  for (const card of cards) {
+    hasher.update(cardDigest(card));
+    hasher.update('\n');
+  }
+  return hasher.digest('base64url');
+}
 function resultMap(members, field = 'latestResult') {
   return Object.fromEntries(members.filter((member) => member.progress?.[field]).map((member) => [member.sessionId, member.progress[field]]));
 }
@@ -56,6 +87,15 @@ function pointsAfter(current, baseline) {
     if (point && (!before || before.sessionId !== member.sessionId || point.seq > before.seq)) return false;
   }
   return true;
+}
+/* Perf: lastSeenGeneration is process-scoped: it only tells whether a retired member's saved runtime was
+   observed by this process, which seenMembers answers in memory. Comparing it made the first build after every
+   restart rewrite every record (one fsync'd write per root), so record writes ignore it. */
+function knownMembersKey(knownMembers) {
+  return stable(Object.fromEntries(Object.entries(knownMembers ?? {}).map(([id, saved]) => {
+    const { lastSeenGeneration: _generation, ...rest } = saved ?? {};
+    return [id, rest];
+  })));
 }
 function cachedMember(member, pending, generation) {
   return {
@@ -88,11 +128,19 @@ async function mapLimit(items, limit, operation) {
   return Promise.all(items.map((item, index) => run(() => operation(item, index))));
 }
 
+/* Test harnesses replace refresh() on the instance to drive the paths below; detect that by own property. The Host
+   reaches this service through cordis' traceable Proxy, whose every method read returns a fresh wrapper, so comparing
+   this.refresh with the prototype method was always unequal there: every snapshot(), follow(), card event, act() and
+   pin() fell back to a full rebuild of all cards. */
+function refreshOverridden(service) {
+  return Object.prototype.hasOwnProperty.call(service, 'refresh');
+}
+
 export default class T3InboxService extends TypertRemoteService {
   static inject = ['sessionController', 'sessionProjections', 'sessionQuery', 'storageDomain', 'workspaceRegistry', 'subagents', 'sessions', 'typertGateway', 'typert', 'cordisInspect'];
 
   constructor(ctx) {
-    super(ctx, 't3Inbox');
+    super(ctx, 't3InboxPlus');
     this.generation = randomUUID();
     this.contextSecret = randomUUID();
     this.pending = new Map();
@@ -100,6 +148,7 @@ export default class T3InboxService extends TypertRemoteService {
     this.followers = new Set();
     this.memberCache = new Map();
     this.rootSummaries = new Map();
+    this.memberToRoot = new Map();
     this.lastSnapshotSignature = null;
     this.internalDomainWrites = 0;
     this.snapshotMutationEpoch = 0;
@@ -107,15 +156,27 @@ export default class T3InboxService extends TypertRemoteService {
     this.stats = { buildCount: 0, lastBuildMs: null, lastListMs: null, lastTreeMs: null, lastMemberMs: null, lastRoots: 0, lastMembers: 0, lastRetired: 0, lastTreeCalls: 0, lastMemberCalls: 0, lastMemberErrors: 0, lastAt: null };
     this.refreshing = null;
     this.refreshAgain = false;
+    this.disposed = false;
+    this.initialEnrolledAt = null;
+    this.pendingCardRefreshes = new Set();
+    this.cardRefreshFlush = null;
     this.prepareLimit = createLimiter(2);
   }
 
   async [Service.init]() {
     const ctx = this.ctx;
+    /* Read-only cold-start timing for getStats: service init to the first ready snapshot. */
+    this.coldStart = { initAt: Date.now(), firstReadyAt: null, firstBuildMs: null };
     this.domain = await ctx.storageDomain.open({
       name: DOMAIN, version: 1, layout: 'per-record', invalidRecords: 'backup-and-skip',
       tables: { records: { valueSchema: recordSchema } },
     });
+    let earliestEnroll = Infinity;
+    for (const [, rec] of this.domain?.table?.('records')?.entries?.() ?? []) {
+      const at = finiteEpochMs(rec?.enrollment?.at);
+      if (at !== null && at < earliestEnroll) earliestEnroll = at;
+    }
+    this.initialEnrolledAt = Number.isFinite(earliestEnroll) ? earliestEnroll : null;
     this.settingsDomain = await ctx.storageDomain.open({
       name:SETTINGS_DOMAIN, version:1, layout:'per-record', invalidRecords:'backup-and-skip',
       // Preserve malformed JSON records so the UI can report damage and offer Reset.
@@ -125,11 +186,18 @@ export default class T3InboxService extends TypertRemoteService {
     ctx.effect(() => () => this.settingsDomain.close(), 't3-inbox: settings domain');
     await this.ensureSnoozeSettings();
     ctx.effect(() => () => this.domain.close(), 't3-inbox: domain');
+    // A hot-reloaded or disabled service must end its follow() streams; otherwise clients keep
+    // waiting on the disposed instance forever and never reconnect to the new one.
+    ctx.effect(() => () => {
+      this.disposed = true;
+      for (const listener of [...(this.followers ?? [])]) listener(null);
+    }, 't3-inbox: end follow streams on dispose');
     ctx.effect(() => () => clearTimeout(this.wakeTimer), 't3-inbox: wake timer');
+    ctx.effect(() => () => releaseColdLogDecoder(), 't3-inbox: cold log decoder');
     ctx.effect(() => ctx.typert.register(TYPERT), 't3-inbox: strict Remote descriptors');
     ctx.effect(() => ctx.cordisInspect.register({
       manifest: {
-        id: 'T3Inbox',
+        id: 'T3InboxPlus',
         description: 'Read-only timing and cardinality for the Inbox Host projection.',
         methods: [{
           name: 'getStats', description: 'Return sanitized projection timing and member counts.',
@@ -138,13 +206,13 @@ export default class T3InboxService extends TypertRemoteService {
         }],
       },
       query: (method) => {
-        if (method !== 'getStats') throw new Error(`Unknown T3Inbox method ${method}`);
+        if (method !== 'getStats') throw new Error(`Unknown T3InboxPlus method ${method}`);
         const cards = (this.currentSnapshot?.cards ?? []).map((card) => ({
           sessionId: card.sessionId,
           providerId: card.providerId ?? null,
           modelId: card.modelId ?? null,
         }));
-        return { ...this.stats, generation: this.generation, phase: this.currentSnapshot.phase, cards };
+        return { ...this.stats, coldStart: this.coldStart ?? null, generation: this.generation, phase: this.currentSnapshot.phase, cards };
       },
     }), 't3-inbox: read-only projection statistics');
     this.projection = await ctx.sessionProjections.register({
@@ -157,8 +225,8 @@ export default class T3InboxService extends TypertRemoteService {
     const trackPending = (sessionId, kind, identity) => {
       const id = randomUUID();
       this.pending.set(id, { sessionId, kind, identity });
-      this.requestRefresh();
-      return () => { this.pending.delete(id); this.requestRefresh(); };
+      this.scheduleCardRefresh(sessionId);
+      return () => { this.pending.delete(id); this.scheduleCardRefresh(sessionId); };
     };
     const onRequest = (kind, request, next) => {
       const sessionId = request.agent?.id;
@@ -174,17 +242,21 @@ export default class T3InboxService extends TypertRemoteService {
       return Promise.resolve().then(next).finally(release);
     };
     ctx.on('approval/request', (request, next) => onRequest('approval', request, next));
-    // Legacy waterfall name — current UserQuestionService.ask has no waterfall; kept for compat.
+    // ask() dispatches this Agent-scoped waterfall, but a forwarded Web answerer (api-remotes) that runs before this
+    // listener settles the request without calling next(), so the listener alone can miss answered questions.
     ctx.on('user-questions/request', (request, next) => onRequest('question', request, next));
-    // Real ask seam: wrap userQuestions.ask so product question cards mark needsYou / Input.
-    // Optional — ask has no waterfall; Client pendingInteraction overlay is the other half.
-    // Synthesize identity (T3 allows Snooze during user_input; Host canSnooze needs continuity).
+    // Wrap userQuestions.ask so product question cards mark needsYou / Input; the Client pendingInteraction overlay
+    // is the other half. Synthesize identity (T3 allows Snooze during user_input; Host canSnooze needs continuity).
+    // The wrapper lives on the shared service instance, so it is installed as an effect: disposing this plugin
+    // (disable, upgrade, hot reload) restores the previous method instead of stacking wrappers bound to a dead service.
     const userQuestions = ctx.get?.('userQuestions') ?? ctx.userQuestions;
-    if (userQuestions?.ask) {
+    if (typeof userQuestions?.ask === 'function') ctx.effect(() => {
+      const raw = userQuestions[Symbol.for('cordis.original')] ?? userQuestions;
+      const previous = Object.getOwnPropertyDescriptor(raw, 'ask');
       const originalAsk = userQuestions.ask.bind(userQuestions);
-      userQuestions.ask = async (request) => {
+      const wrappedAsk = async (request) => {
         const sessionId = request?.agent?.id;
-        if (!sessionId) return originalAsk(request);
+        if (!sessionId || this.disposed) return originalAsk(request);
         /* ask() may nest questions under several keys depending on seam version. */
         const questionItems = [
           ...(Array.isArray(request?.questions) ? request.questions : []),
@@ -204,7 +276,14 @@ export default class T3InboxService extends TypertRemoteService {
         try { return await originalAsk(request); }
         finally { release(); }
       };
-    }
+      raw.ask = wrappedAsk;
+      return () => {
+        // Another plugin wrapped after us: leave the chain intact; the disposed guard above makes ours a passthrough.
+        if (Object.getOwnPropertyDescriptor(raw, 'ask')?.value !== wrappedAsk) return;
+        if (previous) Object.defineProperty(raw, 'ask', previous);
+        else delete raw.ask;
+      };
+    }, 't3-inbox: userQuestions.ask tracking');
     for (const item of ctx.typertGateway.getPendingRemoteEvents()) {
       const kind = item.event === 'approval/request' ? 'approval' : item.event === 'user-questions/request' ? 'question' : 'other';
       const key = `seed:${item.event}:${item.agentId}`;
@@ -213,9 +292,16 @@ export default class T3InboxService extends TypertRemoteService {
 
     ctx.on('domain/changed', (change) => {
       if ((this.internalDomainWrites ?? 0) > 0) return;
-      if (change.domain === DOMAIN || change.domain === SETTINGS_DOMAIN) this.requestRefresh();
+      if (
+        change.domain === DOMAIN
+        || change.domain === SETTINGS_DOMAIN
+        || (change.domain === 'workspace' && change.table === 'workspaces')
+      ) {
+        this.requestRefresh();
+      }
     });
     ctx.on('session/event', (session, event) => {
+      if (isSomaPaSession({ sessionId: session?.id, cwd: session?.header?.cwd })) return;
       if (!['turn/start', 'turn/end', 'user/message', 'model/selection'].includes(event.type)) return;
       const live = ctx.sessions.get(session.id);
       if (live) {
@@ -226,19 +312,54 @@ export default class T3InboxService extends TypertRemoteService {
             ...(event.type !== 'model/selection' && prior?.modelSelection !== undefined ? { modelSelection: prior.modelSelection } : {}),
             progress: this.projection.stateOf(live),
             header: live.header,
+            updatedAt: this.sessionUpdatedAt?.get(session.id) ?? null,
           });
         } catch { this.memberCache.delete(session.id); }
       }
+      this.scheduleCardRefresh(session.id);
+    }, { global: true });
+    const scheduleOrRefresh = (sessionId) => {
+      if (sessionId) this.scheduleCardRefresh(sessionId);
+      else this.requestRefresh();
+    };
+    const apiSessionId = (payload) => (typeof payload === 'string' ? payload : payload?.sessionId ?? null);
+    ctx.on('session/created', (payload) => {
+      const id = payload?.session?.id ?? payload?.sessionId ?? payload?.id;
+      const cwd = payload?.session?.header?.cwd ?? payload?.cwd;
+      if (isSomaPaSession({ sessionId: id, cwd })) return;
       this.requestRefresh();
     }, { global: true });
-    ctx.on('session/created', () => this.requestRefresh(), { global: true });
-    ctx.on('session/disposed', () => this.requestRefresh(), { global: true });
-    ctx.on('agent/status', () => this.requestRefresh(), { global: true });
-    ctx.on('agent/created', ({ agent }) => { this.ownerEpochs.set(agent.id, randomUUID()); this.requestRefresh(); }, { global: true });
-    ctx.on('agent/disposed', ({ agent }) => { this.ownerEpochs.set(agent.id, randomUUID()); this.requestRefresh(); }, { global: true });
-    for (const event of ['api-session/added', 'api-session/status', 'api-session/error', 'api-session/removed', 'subagent/start', 'subagent/end']) ctx.on(event, () => this.requestRefresh());
-    await this.refresh();
-    if (this.currentSnapshot.phase === 'unavailable') throw new Error(`Inbox initial baseline failed: ${this.currentSnapshot.error ?? 'unknown error'}`);
+    ctx.on('session/disposed', (payload) => {
+      const id = payload?.session?.id ?? payload?.sessionId ?? payload?.id;
+      if (isSomaPaSession({ sessionId: id })) return;
+      this.requestRefresh();
+    }, { global: true });
+    ctx.on('agent/status', (payload) => {
+      const id = payload?.agent?.id ?? payload?.sessionId ?? null;
+      if (isSomaPaSession({ sessionId: id })) return;
+      scheduleOrRefresh(id);
+    }, { global: true });
+    ctx.on('agent/created', (payload) => {
+      const id = payload?.agent?.id ?? null;
+      if (isSomaPaSession({ sessionId: id })) return;
+      if (id) this.ownerEpochs.set(id, randomUUID());
+      scheduleOrRefresh(id);
+    }, { global: true });
+    ctx.on('agent/disposed', (payload) => {
+      const id = payload?.agent?.id ?? null;
+      if (isSomaPaSession({ sessionId: id })) return;
+      if (id) this.ownerEpochs.set(id, randomUUID());
+      scheduleOrRefresh(id);
+    }, { global: true });
+    for (const event of ['api-session/status', 'api-session/error']) ctx.on(event, (payload) => {
+      const id = apiSessionId(payload);
+      if (isSomaPaSession({ sessionId: id })) return;
+      scheduleOrRefresh(id);
+    });
+    for (const event of ['api-session/added', 'api-session/removed', 'subagent/start', 'subagent/end']) ctx.on(event, () => this.requestRefresh());
+    // Build the initial cold baseline in the background so enabling/reloading the plugin finishes
+    // immediately instead of blocking Cordis/DSH; follow() pushes `phase: 'ready'` once built.
+    void this.refresh();
   }
 
   requireOwner() {
@@ -251,7 +372,7 @@ export default class T3InboxService extends TypertRemoteService {
     return `${encoded}.${signature}`;
   }
 
-  verifyContext(token, sessionId, revision) {
+  verifyContext(token, sessionId, revision, { allowExpired = false } = {}) {
     const [encoded, signature] = String(token).split('.');
     if (!encoded || !signature) return false;
     const expected = createHmac('sha256', this.contextSecret).update(encoded).digest();
@@ -259,7 +380,7 @@ export default class T3InboxService extends TypertRemoteService {
     if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) return false;
     try {
       const value = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
-      return value.sessionId === sessionId && value.revision === revision && value.generation === this.generation && value.expiresAt > Date.now() ? value : false;
+      return value.sessionId === sessionId && value.revision === revision && value.generation === this.generation && (allowExpired || value.expiresAt > Date.now()) ? value : false;
     } catch { return false; }
   }
 
@@ -316,7 +437,7 @@ export default class T3InboxService extends TypertRemoteService {
   }
 
   publishSnapshot(nextBase) {
-    const signature = stable({ ...nextBase, revision: 0 });
+    const signature = snapshotSignature(nextBase);
     if (signature !== this.lastSnapshotSignature) {
       this.lastSnapshotSignature = signature;
       this.currentSnapshot = { ...nextBase, revision: (this.currentSnapshot?.revision ?? 0) + 1 };
@@ -333,16 +454,23 @@ export default class T3InboxService extends TypertRemoteService {
         await Promise.resolve();
         await Promise.resolve();
         do {
+          if (this.disposed) return;
           this.refreshAgain = false;
           const startEpoch = this.snapshotMutationEpoch ?? 0;
           const next = await this.buildSnapshot();
+          if (this.disposed || !next) return;
           if ((this.snapshotMutationEpoch ?? 0) !== startEpoch) {
             this.refreshAgain = true;
             continue;
           }
           this.publishSnapshot(next);
-        } while (this.refreshAgain);
+          if (this.coldStart && this.coldStart.firstReadyAt === null) {
+            this.coldStart.firstReadyAt = Date.now();
+            this.coldStart.firstBuildMs = this.stats?.lastBuildMs ?? null;
+          }
+        } while (this.refreshAgain && !this.disposed);
       } catch (error) {
+        if (this.disposed) return;
         this.ctx.logger?.warn?.('t3-inbox refresh failed', error);
         this.lastSnapshotSignature = null;
         this.currentSnapshot = { ...this.currentSnapshot, phase: 'unavailable', error: error instanceof Error ? error.message : String(error), revision: (this.currentSnapshot?.revision ?? 0) + 1 };
@@ -354,12 +482,174 @@ export default class T3InboxService extends TypertRemoteService {
 
   refresh() { return this.requestRefresh(); }
 
-  async readMember(sessionId, label, signal) {
+  /* Deliver turn/start, turn/end, and agent/status updates for known root or member sessions via
+     O(1) incremental card refresh instead of rebuilding the entire workspace, and coalesce bursts
+     into a single snapshot publish. */
+  resolveRootSessionId(sessionId) {
+    if (!sessionId) return null;
+    if (this.rootSummaries?.has(sessionId)) return sessionId;
+    const mapped = this.memberToRoot?.get(sessionId);
+    if (mapped && this.rootSummaries?.has(mapped)) return mapped;
+    return null;
+  }
+
+  scheduleCardRefresh(sessionId) {
+    if (!sessionId || this.disposed) return;
+    const rootId = this.resolveRootSessionId(sessionId);
+    if (refreshOverridden(this) || this.currentSnapshot?.phase !== 'ready' || !rootId) {
+      this.requestRefresh();
+      return;
+    }
+    this.pendingCardRefreshes ??= new Set();
+    this.pendingCardRefreshes.add(rootId);
+    if (this.cardRefreshFlush) return;
+    this.cardRefreshFlush = (async () => {
+      try {
+        await Promise.resolve();
+        await Promise.resolve();
+        while (this.pendingCardRefreshes.size > 0 && !this.disposed) {
+          const ids = [...this.pendingCardRefreshes];
+          this.pendingCardRefreshes.clear();
+          try {
+            if (ids.length === 1) await this.refreshSessionCard(ids[0]);
+            else await this.refreshSessionCards(ids);
+          } catch (error) {
+            this.ctx.logger?.warn?.('t3-inbox card refresh failed', error);
+            this.requestRefresh();
+          }
+        }
+      } finally {
+        this.cardRefreshFlush = null;
+        if (this.pendingCardRefreshes?.size > 0 && !this.disposed) {
+          const nextId = this.pendingCardRefreshes.values().next().value;
+          if (nextId) this.scheduleCardRefresh(nextId);
+        }
+      }
+    })();
+  }
+
+  /* Perf: an unloaded tree cannot change unless one of its session logs changes. Key the cached
+     listDescendants() result by the listing updatedAt of the root and every child; any loaded
+     (live) member, diagnostic, or external subagent bypasses the cache. */
+  treeKey(rootId, summary, descendants) {
+    const at = this.sessionUpdatedAt;
+    if (!at || summary?.updatedAt == null || typeof this.ctx.sessions?.get !== 'function') return null;
+    const ids = [rootId, ...descendants.filter((item) => item.kind === 'child').map((item) => item.id)];
+    if (ids.some((id) => this.ctx.sessions.get(id))) return null;
+    return ids.map((id) => `${id}@${id === rootId ? summary.updatedAt : (at.get(id) ?? 'missing')}`).join('|');
+  }
+
+  cachedDescendants(rootId, summary) {
+    const entry = this.treeCache?.get(rootId);
+    if (!entry) return null;
+    const key = this.treeKey(rootId, summary, entry.descendants);
+    if (key === null || key !== entry.key) { this.treeCache.delete(rootId); return null; }
+    return entry.descendants;
+  }
+
+  rememberDescendants(rootId, summary, descendants) {
+    this.treeCache ??= new Map();
+    if (descendants.some((item) => item.kind === 'diagnostic' || item.mode === 'external')) { this.treeCache.delete(rootId); return; }
+    const key = this.treeKey(rootId, summary, descendants);
+    if (key === null) this.treeCache.delete(rootId);
+    else this.treeCache.set(rootId, { key, descendants });
+  }
+
+  /* Perf: the cold build reads each cold Session log once (lib/cold-log.js) instead of replaying it through
+     the Host three times (observeSession, sessionController.state, subagents.listDescendants). Live, unlisted
+     or unreadable Sessions keep the Host path, so their values and errors stay the Host's own. Artifact paths
+     follow the persistence layout from the listing's cwd; the root comes from one sessionPersistence.stat(). */
+  coldReader() {
+    const persistence = this.ctx.get?.('sessionPersistence');
+    if (typeof persistence?.stat !== 'function' || !this.sessionCwd?.size) return null;
+    this.sessionRoot ??= (async () => {
+      let tries = 0;
+      for (const [id, cwd] of this.sessionCwd) {
+        if (typeof cwd !== 'string' || !cwd || this.ctx.sessions?.get?.(id)) continue;
+        if (++tries > 3) break;
+        try {
+          const snapshot = await persistence.stat(id);
+          const root = snapshot?.formatStatus === 'current' && snapshot.location?.kind === 'jsonl' ? sessionRootOf(snapshot.location.path, cwd, id) : null;
+          if (root) return root;
+        } catch { /* try another Session */ }
+      }
+      return null;
+    })().then((root) => {
+      if (!root) this.sessionRoot = undefined; // retry with the next reader instead of pinning the Host path
+      return root;
+    });
+    const rootPromise = this.sessionRoot;
+    const reads = new Map();
+    return {
+      read: (sessionId) => {
+        let pending = reads.get(sessionId);
+        if (!pending) {
+          const cwd = this.sessionCwd?.get(sessionId);
+          pending = typeof cwd !== 'string' || !cwd ? Promise.resolve(null)
+            : rootPromise.then((root) => (root ? readColdSession(sessionLogPath(root, cwd, sessionId), sessionId) : null));
+          reads.set(sessionId, pending);
+        }
+        return pending;
+      },
+    };
+  }
+
+  /* A cold Session's passive state needs no log read: StateController.readState answers a Session without an
+     Agent with active/running false, queue null and the Gateway's pending kinds (its cursor is unused here). */
+  passiveStateAllowed(sessionId, header) {
+    if (this.ctx.sessions?.get?.(sessionId) || this.ctx.get?.('agents')?.get?.(sessionId)) return false;
+    return Boolean(this.sessionUpdatedAt?.has(sessionId) && header && header.cwd !== undefined);
+  }
+
+  passiveColdState(sessionId) {
+    const kinds = new Set();
+    for (const { event, agentId } of this.ctx.typertGateway?.getPendingRemoteEvents?.() ?? []) {
+      if (String(agentId) !== sessionId) continue;
+      kinds.add(event === 'approval/request' ? 'approval' : event === 'user-questions/request' ? 'question' : 'other');
+    }
+    return { active: false, running: false, queue: null, pendingInput: [...kinds] };
+  }
+
+  async readDescendants(rootId, cold) {
+    if (!cold) return this.ctx.subagents.listDescendants(rootId);
+    return listCatalogDescendants(rootId, async (id) => {
+      if (!this.ctx.sessions?.get?.(id)) {
+        const derived = await cold.read(id);
+        if (derived) return derived.catalog;
+      }
+      const observation = await this.ctx.sessionQuery.observeSession(id, {});
+      try {
+        const entries = observation.projections?.values?.subagentCatalog;
+        if (entries === undefined) {
+          throw Object.assign(new Error('listing subagents requires the registered subagentCatalog projection'), { fatal: true, code: 'SUBAGENT_CONTROL_PROJECTIONS_UNAVAILABLE' });
+        }
+        return entries;
+      } finally { observation[Symbol.dispose](); }
+    });
+  }
+
+  /* Perf: an unloaded, idle session cannot change until it is loaded again (then it is live) or its
+     log changes (updatedAt), so reuse its cold state instead of re-reading it on every rebuild. */
+  async readSessionState(sessionId, live, signal, passive = false) {
+    this.coldStateCache ??= new Map();
+    const updatedAt = this.sessionUpdatedAt?.get(sessionId);
+    const entry = this.coldStateCache.get(sessionId);
+    if (!live && updatedAt != null && entry?.updatedAt === updatedAt && !this.ctx.sessions?.get?.(sessionId)) return entry.state;
+    const state = passive && !live ? this.passiveColdState(sessionId) : await this.ctx.sessionController.state({ sessionId }, signal);
+    const coldIdle = state?.active === false && state.queue === null && !state.running && !(state.pendingInput?.length);
+    if (!live && updatedAt != null && coldIdle && !this.ctx.sessions?.get?.(sessionId)) this.coldStateCache.set(sessionId, { updatedAt, state });
+    else this.coldStateCache.delete(sessionId);
+    return state;
+  }
+
+  async readMember(sessionId, label, signal, coldLogs = null) {
     const live = this.ctx.sessions.get(sessionId);
+    const updatedAt = this.sessionUpdatedAt?.get(sessionId) ?? null;
     let cached = live ? undefined : this.memberCache.get(sessionId);
+    if (cached && updatedAt != null && cached.updatedAt !== updatedAt) cached = undefined;
     if (!cached) {
       if (live) {
-        cached = { progress: this.projection.stateOf(live), header: live.header };
+        cached = { progress: this.projection.stateOf(live), header: live.header, updatedAt };
         const prior = this.memberCache.get(sessionId);
         if (prior && prior.modelSelection !== undefined) {
           cached.modelSelection = prior.modelSelection;
@@ -375,21 +665,34 @@ export default class T3InboxService extends TypertRemoteService {
           } catch (_) { /* keep progress-only live cache */ }
         }
       } else {
-        const observation = await this.ctx.sessionQuery.observeSession(sessionId, { signal, projectionMode: 'all' });
-        try {
-          const value = observation.projections?.values?.[PROJECTION_KEY];
-          if (!value) throw new Error('Inbox progress projection is unavailable');
+        const derived = coldLogs ? await coldLogs.read(sessionId) : null;
+        if (derived && this.passiveStateAllowed(sessionId, derived.header)) {
           cached = {
-            progress: value,
-            header: observation.header,
-            title: projectionTitle(observation.projections?.values?.title),
-            modelSelection: observation.projections?.values?.modelSelection ?? null,
+            progress: derived.progress,
+            header: derived.header,
+            title: projectionTitle(derived.title),
+            modelSelection: derived.modelSelection,
+            updatedAt,
           };
-        } finally { observation[Symbol.dispose](); }
+        } else {
+          const observation = await this.ctx.sessionQuery.observeSession(sessionId, { signal, projectionMode: 'all' });
+          try {
+            const value = observation.projections?.values?.[PROJECTION_KEY];
+            if (!value) throw new Error('Inbox progress projection is unavailable');
+            cached = {
+              progress: value,
+              header: observation.header,
+              title: projectionTitle(observation.projections?.values?.title),
+              modelSelection: observation.projections?.values?.modelSelection ?? null,
+              updatedAt,
+            };
+          } finally { observation[Symbol.dispose](); }
+        }
       }
       this.memberCache.set(sessionId, cached);
     }
-    const state = await this.ctx.sessionController.state({ sessionId }, signal);
+    const passive = Boolean(coldLogs) && !live && this.passiveStateAllowed(sessionId, cached.header);
+    const state = await this.readSessionState(sessionId, live, signal, passive);
     const cold = state.active === false && state.queue === null;
     const coldIdle = cold && !state.running && !(state.pendingInput?.length);
     return {
@@ -421,14 +724,23 @@ export default class T3InboxService extends TypertRemoteService {
     return result;
   }
 
-  async buildCard(summary, runMember, timings = null, workspaceBySessionId = null) {
+  async buildCard(summary, runMember, timings = null, workspaceBySessionId = null, gitInfoByCwd = null, cold = null) {
     const rootId = summary.sessionId;
     let descendants = [];
     let treeError = null;
-    if (timings) timings.treeCalls += 1;
     const treeStart = performance.now();
-    try { descendants = await this.ctx.subagents.listDescendants(rootId); }
-    catch (error) { treeError = error instanceof Error ? error.message : String(error); }
+    try {
+      const cachedTree = this.cachedDescendants(rootId, summary);
+      if (cachedTree) {
+        descendants = cachedTree;
+        if (timings) timings.treeHits = (timings.treeHits ?? 0) + 1;
+      } else {
+        if (timings) timings.treeCalls += 1;
+        descendants = await this.readDescendants(rootId, cold);
+        this.rememberDescendants(rootId, summary, descendants);
+      }
+    }
+    catch (error) { treeError = error instanceof Error ? error.message : String(error); this.treeCache?.delete(rootId); }
     finally { if (timings) timings.treeMs += performance.now() - treeStart; }
     const diagnostic = descendants.find((item) => item.kind === 'diagnostic');
     if (diagnostic) treeError = `Subagent tree ${diagnostic.reason}`;
@@ -442,14 +754,23 @@ export default class T3InboxService extends TypertRemoteService {
     if (timings) timings.memberCalls += rows.length;
     const memberStart = performance.now();
     const currentMembers = await Promise.all(rows.map((row) => runMember(async () => {
-      try { return await this.readMember(row.sessionId, row.label, new AbortController().signal); }
+      try { return await this.readMember(row.sessionId, row.label, new AbortController().signal, cold); }
       catch (error) { if (timings) timings.memberErrors += 1; return { sessionId: row.sessionId, label: row.label, error: error instanceof Error ? error.message : String(error) }; }
     })));
     if (timings) timings.memberMs += performance.now() - memberStart;
     const table = this.domain.table('records');
     let metadata = table.get(rootId);
     if (!metadata) {
-      const baseline = resultMap(currentMembers);
+      const allResults = resultMap(currentMembers);
+      const enrollCutoff = this.initialEnrolledAt ?? null;
+      // Only treat results from before initial Inbox enrollment as pre-settled baseline;
+      // newly created sessions that finish their first turn before first scan stay unread/Active.
+      const baseline = enrollCutoff === null
+        ? allResults
+        : Object.fromEntries(Object.entries(allResults).filter(([, pt]) => {
+            const at = finiteEpochMs(pt?.time);
+            return at === null || at <= enrollCutoff;
+          }));
       const now = Date.now();
       metadata = {
         revision: 0, settledThrough: baseline, settledAt: null, settledOverride: null, unsettledAt: null,
@@ -460,12 +781,15 @@ export default class T3InboxService extends TypertRemoteService {
       await this.withInternalDomainWrite(() => table.put(rootId, metadata));
     }
     const present = new Set(rows.map((row) => row.sessionId));
+    this.seenMembers ??= new Set();
+    for (const member of currentMembers) if (member.progress && member.runtime) this.seenMembers.add(member.sessionId);
+    const seenHere = (saved) => saved.lastSeenGeneration === this.generation || this.seenMembers.has(saved.progress.sessionId);
     const retired = Object.values(metadata.knownMembers ?? {}).filter((saved) => !present.has(saved.progress.sessionId) && (
       comparePoint(saved.progress.latestResult, metadata.settledThrough[saved.progress.sessionId]) || saved.pending.length > 0 || saved.runtime.running
     )).map((saved) => ({
       ...clone(saved), sessionId: saved.progress.sessionId, retired: true,
-      runtime: saved.lastSeenGeneration === this.generation ? saved.runtime : { running: false, queue: null, startedAt: saved.runtime.startedAt, completeness: 'unavailable' },
-      pending: saved.lastSeenGeneration === this.generation ? saved.pending : saved.pending.map((item) => ({ sessionId: item.sessionId, kind: 'other', identity: null })),
+      runtime: seenHere(saved) ? saved.runtime : { running: false, queue: null, startedAt: saved.runtime.startedAt, completeness: 'unavailable' },
+      pending: seenHere(saved) ? saved.pending : saved.pending.map((item) => ({ sessionId: item.sessionId, kind: 'other', identity: null })),
     }));
     const members = [...currentMembers, ...retired];
     if (timings) timings.retired += retired.length;
@@ -473,7 +797,7 @@ export default class T3InboxService extends TypertRemoteService {
     const pending = [...pendingByMember.values()].flat();
     const complete = !treeError && members.every((member) => member.progress && !member.error && member.runtime?.completeness === 'complete');
     const knownMembers = Object.fromEntries(members.filter((member) => member.progress && member.runtime).map((member) => [member.sessionId, cachedMember(member, pendingByMember.get(member.sessionId), this.generation)]));
-    if (stable(knownMembers) !== stable(metadata.knownMembers ?? {})) {
+    if (knownMembersKey(knownMembers) !== knownMembersKey(metadata.knownMembers)) {
       metadata = await this.withInternalDomainWrite(() => table.update(rootId, (current) => ({ ...current, knownMembers })));
     }
     const runtime = {
@@ -517,7 +841,19 @@ export default class T3InboxService extends TypertRemoteService {
     const modelId = pickStr(route?.model, lastUsed?.model, headerConfig?.model, summary.model);
     const providerId = pickStr(route?.provider, lastUsed?.provider, headerConfig?.provider, summary.provider);
     const cwd = summary.cwd ?? null;
-    const gitInfo = readGitInfo(cwd);
+    let gitInfo;
+    if (gitInfoByCwd && cwd) {
+      gitInfo = gitInfoByCwd.get(cwd);
+      if (!gitInfo) {
+        gitInfo = readGitInfo(cwd);
+        gitInfoByCwd.set(cwd, gitInfo);
+      }
+    } else {
+      gitInfo = readGitInfo(cwd);
+    }
+    if (this.memberToRoot) {
+      for (const member of members) this.memberToRoot.set(member.sessionId, rootId);
+    }
     const card = {
       sessionId: rootId,
       createdAt,
@@ -548,15 +884,26 @@ export default class T3InboxService extends TypertRemoteService {
     const listStart = performance.now();
     const listing = await this.ctx.sessionController.list({}, new AbortController().signal);
     timings.listMs = performance.now() - listStart;
-    const roots = listing.items.filter((item) => item.origin !== 'subagent' && !item.blank);
+    const roots = listing.items.filter((item) => item.origin !== 'subagent' && !item.blank && !isSomaPaSession(item));
     this.rootSummaries = new Map(roots.map((item) => [item.sessionId, item]));
+    this.sessionUpdatedAt = new Map(listing.items.map((item) => [item.sessionId, item.updatedAt]));
+    this.sessionCwd = new Map(listing.items.map((item) => [item.sessionId, item.cwd]));
+    for (const id of [...(this.treeCache?.keys() ?? [])]) if (!this.rootSummaries.has(id)) this.treeCache.delete(id);
+    for (const id of [...(this.coldStateCache?.keys() ?? [])]) if (!this.sessionUpdatedAt.has(id)) this.coldStateCache.delete(id);
     const workspaceBySessionId = new Map();
     for (const workspace of this.ctx.workspaceRegistry.list()) {
       for (const sid of workspace.sessionIds ?? []) workspaceBySessionId.set(sid, workspace);
     }
-    const runMember = createLimiter(2);
-    const cards = await mapLimit(roots, 2, (summary) => this.buildCard(summary, runMember, timings, workspaceBySessionId));
+    const gitInfoByCwd = new Map();
+    this.memberToRoot = new Map();
+    const runMember = createLimiter(8);
+    const cold = this.coldReader();
+    const cards = (await mapLimit(roots, 8, (summary) => (
+      this.disposed ? null : this.buildCard(summary, runMember, timings, workspaceBySessionId, gitInfoByCwd, cold)
+    ))).filter(Boolean);
+    if (this.disposed) return null;
     const now = Date.now();
+    if (this.initialEnrolledAt == null) this.initialEnrolledAt = now;
     this.scheduleWakeTimer(cards, now);
     const receipts = this.computeReceipts(now);
     const result = { ...EMPTY_SNAPSHOT, generation: this.generation, phase: 'ready', cards, receipts, snoozeSettings:this.readSnoozeSettings() };
@@ -565,24 +912,43 @@ export default class T3InboxService extends TypertRemoteService {
       lastBuildMs: performance.now() - buildStart,
       lastListMs: timings.listMs, lastTreeMs: timings.treeMs, lastMemberMs: timings.memberMs,
       lastRoots: cards.length, lastMembers: cards.reduce((total, card) => total + card.members.length, 0),
-      lastRetired: timings.retired, lastTreeCalls: timings.treeCalls, lastMemberCalls: timings.memberCalls,
+      lastRetired: timings.retired, lastTreeCalls: timings.treeCalls, lastTreeHits: timings.treeHits ?? 0, lastMemberCalls: timings.memberCalls,
       lastMemberErrors: timings.memberErrors, lastAt: Date.now(),
     };
     return result;
   }
 
+  /* A single-card refresh must re-read the subagent tree and member state instead of trusting caches keyed by
+     the last full listing; children are dropped too so a finished subagent's result reaches the card. */
+  invalidateCardCaches(sessionId) {
+    const priorTree = this.treeCache?.get(sessionId);
+    const priorCard = this.currentSnapshot?.cards?.find((item) => item.sessionId === sessionId);
+    const descendantIds = new Set([
+      ...(priorTree?.descendants?.filter((item) => item.kind === 'child').map((item) => item.id) ?? []),
+      ...(priorCard?.members?.slice(1).map((member) => member?.sessionId).filter(Boolean) ?? []),
+    ]);
+    this.treeCache?.delete(sessionId);
+    this.coldStateCache?.delete(sessionId);
+    for (const childId of descendantIds) {
+      this.coldStateCache?.delete(childId);
+      this.memberCache?.delete(childId);
+    }
+  }
+
   async refreshSessionCard(sessionId, signal) {
-    if (this.refresh !== T3InboxService.prototype.refresh) return this.refresh();
+    if (refreshOverridden(this)) return this.refresh();
     if (this.currentSnapshot?.phase !== 'ready' || !this.rootSummaries?.has(sessionId)) return this.refresh();
     this.refreshGatewayPendingSeeds();
-    const updatedCard = await this.buildCard(this.rootSummaries.get(sessionId), createLimiter(2), null, null);
+    this.invalidateCardCaches(sessionId);
+    const updatedCard = await this.buildCard(this.rootSummaries.get(sessionId), createLimiter(2), null, null, null, this.coldReader());
     if (signal?.aborted) return;
-    const existingCards = this.currentSnapshot?.cards ?? [];
-    const idx = existingCards.findIndex((item) => item.sessionId === sessionId);
+    const latestCards = this.currentSnapshot?.cards ?? [];
+    const idx = latestCards.findIndex((item) => item.sessionId === sessionId);
     if (idx < 0) return this.refresh();
-    if ((existingCards[idx]?.revision ?? 0) > updatedCard.revision) return;
-    const existingCard = existingCards[idx];
+    if ((latestCards[idx]?.revision ?? 0) > updatedCard.revision) return;
+    const existingCard = latestCards[idx];
     const now = Date.now();
+    let finalCard = updatedCard;
     if (
       existingCard?.context
       && updatedCard.context
@@ -590,14 +956,77 @@ export default class T3InboxService extends TypertRemoteService {
     ) {
       const verified = this.verifyContext(existingCard.context, sessionId, existingCard.revision);
       if (verified && verified.expiresAt > now + (CONTEXT_TTL / 2)) {
-        updatedCard.context = existingCard.context;
+        finalCard = existingCard;
       }
     }
-    const cards = existingCards.slice();
-    cards[idx] = updatedCard;
+    const cards = latestCards.slice();
+    cards[idx] = finalCard;
     this.scheduleWakeTimer(cards, now);
     const receipts = this.computeReceipts(now);
+    const prevRev = this.currentSnapshot?.revision ?? 0;
     this.publishSnapshot({ ...this.currentSnapshot, cards, receipts, snoozeSettings: this.readSnoozeSettings() });
+    if ((this.currentSnapshot?.revision ?? 0) !== prevRev) {
+      this.snapshotMutationEpoch = (this.snapshotMutationEpoch ?? 0) + 1;
+    }
+  }
+
+  async refreshSessionCards(sessionIds, signal) {
+    if (refreshOverridden(this)) return this.refresh();
+    if (this.currentSnapshot?.phase !== 'ready') return this.refresh();
+    const validIds = [];
+    for (const id of sessionIds) {
+      if (!this.rootSummaries?.has(id)) return this.refresh();
+      validIds.push(id);
+    }
+    if (!validIds.length) return;
+    this.refreshGatewayPendingSeeds();
+    for (const id of validIds) this.invalidateCardCaches(id);
+    const workspaceBySessionId = new Map();
+    for (const workspace of this.ctx.workspaceRegistry.list()) {
+      for (const sid of workspace.sessionIds ?? []) workspaceBySessionId.set(sid, workspace);
+    }
+    const gitInfoByCwd = new Map();
+    const runMember = createLimiter(4);
+    const cold = this.coldReader();
+    const updatedList = await mapLimit(validIds, 4, async (id) => {
+      if (signal?.aborted || this.disposed) return null;
+      return { sessionId: id, card: await this.buildCard(this.rootSummaries.get(id), runMember, null, workspaceBySessionId, gitInfoByCwd, cold) };
+    });
+    if (signal?.aborted || this.disposed) return;
+    const latestCards = this.currentSnapshot?.cards ?? [];
+    const indexById = new Map(latestCards.map((item, i) => [item.sessionId, i]));
+    let cards = null;
+    const now = Date.now();
+    for (const entry of updatedList) {
+      if (!entry) continue;
+      const idx = indexById.get(entry.sessionId);
+      if (idx === undefined) return this.refresh();
+      const existingCard = latestCards[idx];
+      if ((existingCard?.revision ?? 0) > entry.card.revision) continue;
+      let finalCard = entry.card;
+      if (
+        existingCard?.context
+        && entry.card.context
+        && stable({ ...existingCard, context: null }) === stable({ ...entry.card, context: null })
+      ) {
+        const verified = this.verifyContext(existingCard.context, entry.sessionId, existingCard.revision);
+        if (verified && verified.expiresAt > now + (CONTEXT_TTL / 2)) {
+          finalCard = existingCard;
+        }
+      }
+      if (finalCard !== existingCard) {
+        cards ??= latestCards.slice();
+        cards[idx] = finalCard;
+      }
+    }
+    const nextCards = cards ?? latestCards;
+    this.scheduleWakeTimer(nextCards, now);
+    const receipts = this.computeReceipts(now);
+    const prevRev = this.currentSnapshot?.revision ?? 0;
+    this.publishSnapshot({ ...this.currentSnapshot, cards: nextCards, receipts, snoozeSettings: this.readSnoozeSettings() });
+    if ((this.currentSnapshot?.revision ?? 0) !== prevRev) {
+      this.snapshotMutationEpoch = (this.snapshotMutationEpoch ?? 0) + 1;
+    }
   }
 
   async reclassifyCardInSnapshot(sessionId, savedRecord) {
@@ -620,7 +1049,7 @@ export default class T3InboxService extends TypertRemoteService {
     const complete = !existingCard.treeError && members.every((member) => member.progress && !member.error && member.runtime?.completeness === 'complete');
     const knownMembers = Object.fromEntries(members.filter((member) => member.progress && member.runtime).map((member) => [member.sessionId, cachedMember(member, pendingByMember.get(member.sessionId), this.generation)]));
     let effectiveRecord = savedRecord;
-    if (stable(knownMembers) !== stable(savedRecord.knownMembers ?? {})) {
+    if (knownMembersKey(knownMembers) !== knownMembersKey(savedRecord.knownMembers)) {
       effectiveRecord = await this.withInternalDomainWrite(() => this.domain.table('records').update(sessionId, (current) => (current ? { ...current, knownMembers } : current))) ?? savedRecord;
     }
     const runtime = {
@@ -681,10 +1110,13 @@ export default class T3InboxService extends TypertRemoteService {
 
   async snapshot(_request, _signal) {
     this.requireOwner();
-    if (this.refresh !== T3InboxService.prototype.refresh || this.currentSnapshot?.phase !== 'ready') {
+    // Return the current snapshot immediately (including `phase: 'building'` during cold start)
+    // so clients never time out or spam retry errors while the background scan builds; follow()
+    // pushes `phase: 'ready'` as soon as it lands.
+    if (refreshOverridden(this)) {
       await this.refresh();
-    } else if (this.refreshing) {
-      await this.refreshing;
+    } else if (this.currentSnapshot?.phase !== 'ready' && !this.disposed) {
+      void this.refresh();
     }
     return clone(this.currentSnapshot);
   }
@@ -723,7 +1155,7 @@ export default class T3InboxService extends TypertRemoteService {
     }));
     if (status === 'committed') {
       this.snapshotMutationEpoch = (this.snapshotMutationEpoch ?? 0) + 1;
-      if (this.refresh !== T3InboxService.prototype.refresh || this.currentSnapshot?.phase !== 'ready') {
+      if (refreshOverridden(this) || this.currentSnapshot?.phase !== 'ready') {
         await this.refresh();
       } else {
         this.publishSnapshot({ ...this.currentSnapshot, snoozeSettings: this.readSnoozeSettings() });
@@ -734,6 +1166,7 @@ export default class T3InboxService extends TypertRemoteService {
 
   async *follow(_request, signal) {
     this.requireOwner();
+    if (this.disposed || signal?.aborted) return;
     let queued = null;
     let wake = null;
     const listener = (snapshot) => { queued = snapshot; wake?.(); };
@@ -741,12 +1174,15 @@ export default class T3InboxService extends TypertRemoteService {
     const abort = () => { wake?.(); };
     signal.addEventListener('abort', abort);
     try {
-      if (this.refresh !== T3InboxService.prototype.refresh || this.currentSnapshot?.phase !== 'ready') {
+      if (refreshOverridden(this)) {
         await this.refresh();
+      } else if (this.currentSnapshot?.phase !== 'ready' && !this.disposed) {
+        void this.refresh();
       }
+      if (this.disposed || signal?.aborted) return;
       queued = this.currentSnapshot;
       let lastRevision = -1;
-      while (!signal.aborted) {
+      while (!signal.aborted && !this.disposed) {
         if (queued && queued.revision !== lastRevision) {
           const next = queued; queued = null; lastRevision = next.revision;
           yield clone(next);
@@ -841,8 +1277,10 @@ export default class T3InboxService extends TypertRemoteService {
         return current;
       }
       if (request.revision !== current.revision) { outcome = { status: 'stale', effect: null, message: 'The Inbox record changed' }; return current; }
-      const context = this.verifyContext(request.context, request.sessionId, request.revision);
-      if (!context) { outcome = { status: 'stale', effect: null, message: 'The operation context expired or changed Host generation' }; return current; }
+      // Contexts are re-signed only by a full rebuild or a refresh of this card, so an idle card can hold one past
+      // CONTEXT_TTL. Signature, generation and revision still bind it, and settle re-checks context.results below.
+      const context = this.verifyContext(request.context, request.sessionId, request.revision, { allowExpired: true });
+      if (!context) { outcome = { status: 'stale', effect: null, message: 'The operation context is invalid or from another Host generation' }; return current; }
       const card = this.currentSnapshot.cards.find((item) => item.sessionId === request.sessionId);
       if (!card) { outcome = { status: 'not-found', effect: null }; return current; }
       const pinned = Boolean(this.ctx.workspaceRegistry?.pinnedSessionIds?.includes?.(request.sessionId));
@@ -912,7 +1350,7 @@ export default class T3InboxService extends TypertRemoteService {
       return { ...current, revision: nextRevision, settledThrough, settledAt, settledOverride, unsettledAt, snooze: snoozeState, unreadAt, operations };
     }));
     if (signal?.aborted || outcome?.status === 'cancelled') throw new RemoteError('gateway/cancelled', 'Inbox operation was cancelled', {});
-    if (this.refresh !== T3InboxService.prototype.refresh) {
+    if (refreshOverridden(this)) {
       await this.refresh();
     } else if (outcome?.status === 'committed') {
       await this.reclassifyCardInSnapshot(request.sessionId, saved);
@@ -956,7 +1394,7 @@ export default class T3InboxService extends TypertRemoteService {
     } else {
       await this.ctx.workspaceRegistry.unpinSession(request.sessionId);
     }
-    if (this.refresh !== T3InboxService.prototype.refresh) {
+    if (refreshOverridden(this)) {
       await this.refresh();
     } else {
       const recordNow = this.domain?.table?.('records')?.get?.(request.sessionId);

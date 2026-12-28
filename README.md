@@ -1,75 +1,44 @@
-# dsh-t3-inbox
+# T3 Inbox Plus
 
-An attention-first, T3 Code–inspired inbox sidebar for [**DeepSeek Harness**](https://github.com/deepseek-ai/deepseek-harness) — stop babysitting running agents and focus only on what needs your decision right now.
+**English** · [简体中文](README.zh.md) · [Download v0.3.0](https://github.com/Mengzeovo/dsh-t3-inbox/releases/download/v0.3.0/dsh-t3-inbox-plus-0.3.0.tgz) · [MIT](LICENSE)
 
-English | [简体中文](README.zh.md)
+**An independent fork of [tungloong/dsh-t3-inbox](https://github.com/tungloong/dsh-t3-inbox), maintained by [Mengzeovo](https://github.com/Mengzeovo).** Plus adds named multi-folder projects, folder search and native project editing to the original T3-style inbox for DeepSeek Harness.
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.2.4-1b4ed8.svg)](package.json)
-[![DeepSeek Harness](https://img.shields.io/badge/dsh-%3E%3D0.2.2--rc.1-0f1115.svg)](package.json)
+## Keep related folders in one project
 
-> **Disclaimer:** Visual design and attention-inbox workflow are inspired by [T3 Code](https://github.com/pingdotgg/t3code). This is an independent community plugin and is **not** affiliated with Ping Labs or DeepSeek.
+Suppose the storefront lives in `web`, the backend in `api` and the guides in `docs`. Group them under one project called “Storefront” and filter their sessions together.
 
-![Light and Dark sidebar comparison](docs/images/sidebar-light-dark.png)
+1. Choose **Add project → New project** in the inbox. Enter “Storefront” or leave the name blank.
+2. Use **Add folder** for `web`, `api` and `docs`. This is a draft. Canceling it creates nothing.
+3. The first folder is the main one. Choose **Set as main folder** next to `api` to change it. A blank name now previews `api`; an explicit name like “Storefront” stays intact.
+4. Choose **Create project**. The filter, settings and new-session menu show the folder count. Searching for an additional folder also finds the project.
 
-## Why dsh-t3-inbox?
+**Already have a project?** Use **Add project → Existing project** or **Edit project** in the filter or inbox settings to open the native DSH editor. If a new draft points to an existing main folder, Plus leaves the saved name and folders alone.
 
-When you run 10+ coding agent sessions across repositories, chronological sidebars and folder trees turn into noise. You end up burning attention on two things: compulsively checking threads that are still working, and hunting for which chat is stuck waiting on a "Yes".
+DSH saves the project, title and additional folders in separate steps. If the project was created but a later step failed, open the editor to check it rather than creating it again. Available actions depend on the connection’s create, rename and folder-editing permissions.
 
-**dsh-t3-inbox** reorganizes your DeepSeek Harness sidebar around **human attention** instead of chronology:
+## Installation and switching versions
 
-- **Separate running work from what needs you:** In-progress threads sit apart in a quieter **Working** section below (collapsible anytime) instead of cluttering your queue, then surface back to the inbox the moment they finish or need input.
-- **Status and context right on the card:** Every card shows explicit status text (`Approval`, `Input`, `Failed`, `Limited`, `Woke`, `Done`), a colored project monogram, and its Git branch / worktree context so you can see who is waiting at a glance.
-- **Keep the queue clean with Settle and Snooze:** Click **Settle** to move finished threads to the bottom shelf without deleting them, or **Snooze** anything that can wait until later — keeping only what needs action right now in your inbox.
-
-## In Action
-
-Click to **Settle** one thread, hold and **sweep** vertically to clear the rest, press **`⌘Z`** to bring everything back in one frame, or **Snooze** a thread for later:
-
-![Interactive workflow demo: single settle, vertical sweep, ⌘Z undo, and snooze](docs/images/demo-en.gif)
-
-## Features
-
-- **Attention Shelves: Pinned, Active & Working Flow**
-  - Automatically routes threads across **Pinned**, **Active**, and a dedicated **Working** section (muted visual weight, live elapsed timers, collapsible anytime) — keeping running tasks cleanly separated from what needs your decision, then rising back to the top when done, complete with subagent tree aggregation and `Waiting` status indicators.
-  - Every card surfaces explicit status text (`Approval`, `Input`, `Failed`, `Limited`, `Woke`, `Done`), a colored project monogram, and **Git branch & worktree** indicators, plus hover preview cards with full title, project, branch, and current model.
-- **Settle Instead of Archive**
-  - **Settle** moves finished threads to a quiet bottom-anchored **Settled** shelf (`10 + 25` pagination) instead of hiding them away — your inbox stays calm while every thread remains one click away.
-  - Press and **sweep vertically** across Settle, Wake, or Un-settle buttons to process a whole batch at once, backed by a **5-second `⌘Z` / `Ctrl+Z` Undo bar**.
-  - Viewing a session clears its unread `Done` marker automatically; **Mark unread** brings any thread back to attention anytime.
-- **Snooze for Mental Overload & Deferred Follow-Ups**
-  - Not done yet, just not right now? Move low-urgency threads to compact `36px` **Snoozed** rows with live wake countdowns so they stop cluttering your active queue.
-  - Customize up to **8 quick-snooze presets** (`minutes`, `hours`, `days`, or specific weekday clocks) or open the **Custom snooze** modal with a keyboard-accessible calendar and duration picker.
-  - Urgent **Approvals** and newly arrived prompts still surface immediately so critical work is never missed.
-- **Ranked Search, Project Filter, Keyboard & Drag**
-  - **Ranked search** across titles, Git branches, project names, short IDs, and debounced message excerpts (`<mark>` highlights), paired with a multi-select **Project filter** (`Shift+Click`).
-  - **Hold `⌘` / `Ctrl`** (Desktop) to reveal `1–9` jump badges; **`⌘+Click` / `⇧+Click`** multi-select with batch context menus; **drag-and-drop** across `Pinned`, `Active`, and `Settled`; **`F2` or double-click** inline rename.
-- **Zero-Risk Integration, Auto Theme Detection & 8 Languages**
-  - Stores only lightweight plugin attention metadata — never modifies session logs, archives conversations, stops running turns, answers prompts, or cancels queued work.
-  - **1-click escape hatch:** Switch back to the native **Workspaces View** anytime in **Settings → Inbox** with all sessions and preferences intact.
-  - **Auto background** applies T3 colors on the native DSH theme and automatically follows third-party skins; bottom-left **Global panels** keep the chrome flush; localized in **English, 简体中文, 日本語, Español, Français, Deutsch, Русский, and Português**.
-
-## Installation
-
-### Option 1: Via Plugin Manager / Market (Recommended)
-
-Search for **`dsh-t3-inbox`** in `dshmarket` or the Harness **Plugins → Discover** tab, install it, and restart DeepSeek Harness when prompted.
-
-### Option 2: Via CLI
+- The release package is `dsh-t3-inbox-plus` for DSH `^0.4.0-rc.1` (tested with `0.4.0-rc.1`). No API key or build step is required.
+- **Disable the original or an earlier local build before enabling Plus.** Both control the sidebar. Plus stores its own settled and snoozed state, ordering and display preferences. It does not import those records from upstream. Projects and sessions still belong to the same DSH profile.
+- Install the pinned GitHub Release in the desktop profile. Replace `desktop` with `web` or your actual profile name if needed.
 
 ```sh
-dsh plugin add dsh-t3-inbox
+dsh plugin --profile desktop add https://github.com/Mengzeovo/dsh-t3-inbox/releases/download/v0.3.0/dsh-t3-inbox-plus-0.3.0.tgz
 ```
 
-For a specific profile:
+Enable **T3 Inbox Plus** in Plugins and reload if prompted. When installing through DSH Market, check that the repository is **[Mengzeovo/dsh-t3-inbox](https://github.com/Mengzeovo/dsh-t3-inbox)**. The command `dsh plugin add dsh-t3-inbox` installs the original, not Plus.
 
-```sh
-dsh plugin --profile <profile> add dsh-t3-inbox
-```
+For the native sidebar, choose **Settings → Inbox → Sidebar view → Workspaces View**. To switch back to the original plugin, disable Plus first. Switching views does not undo saved changes to DSH projects or sessions.
 
-Restart DeepSeek Harness after installation.
+## Working with the inbox
 
-> **Non-invasive & Reversible:** Prefer the original layout? Flip back to native **Workspaces View** anytime from **Settings → Inbox** (or via the view-switch icon when Global panels are placed at the top) without losing any sessions or settings.
+- **Inherited from upstream:** Pinned, Active, Working, Snoozed and Settled sections separate work that needs your attention from running tasks. Cards show project, branch and worktree context. Sweep to act on several cards, drag to reorder, snooze to follow up later or undo a recent action.
+- **Also in Plus:** Search message text with streaming results in DSH 0.4. Use **Archive settled threads** in the footer to review the selection before confirming. **Settle only changes the inbox; Archive acts on real DSH sessions.**
+
+The following image from [upstream](https://github.com/tungloong/dsh-t3-inbox) illustrates the inherited inbox layout, not the new Plus project dialog.
+
+![Original light and dark inbox layouts](https://raw.githubusercontent.com/Mengzeovo/dsh-t3-inbox/v0.3.0/docs/images/sidebar-light-dark.png)
 
 ## Keyboard Shortcuts
 
@@ -82,7 +51,7 @@ Restart DeepSeek Harness after installation.
 | Undo Settle / Snooze / Unpin | `⌘Z` | `Ctrl+Z` | Active for 5s while Undo bar is shown |
 | Inline rename thread | `F2` / Double-click | `F2` / Double-click | Press `Enter` to save, `Esc` to cancel |
 | Batch select cards / projects | `⌘+Click` / `⇧+Click` | `Ctrl+Click` / `Shift+Click` | Range or toggle selection |
-| Navigate & clear search/menus | `↑` `↓` `←` `→` `Esc` | `↑` `↓` `←` `→` `Esc` | Full ARIA keyboard support |
+| Navigate & clear search/menus | `↑` `↓` `←` `→` `Esc` | `↑` `↓` `←` `→` `Esc` | List and menu navigation |
 
 ## Settings (`Settings → Inbox`)
 
@@ -91,52 +60,35 @@ Open **Settings** from the gear button at the lower left of Inbox View, then cho
 - **Sidebar view**: Switch between **Inbox View** and native **Workspaces View** at any time.
 - **Appearance & layout** *(shown in Inbox View)*:
   - **Background**: `Auto (default)` (T3 `#fafafa` / `#000000` on the native DSH theme, automatically following third-party skins), `T3 colors`, `DSH theme`, or `Custom` light/dark color pickers.
-  - **Global panels**: Choose `Footer (Default)` (next to Settings, up to 3 icons + More menu), `Top`, or `Hidden`.
+  - **Global panels**: Choose `Footer (Default)` (next to Settings, up to 3 icons + More menu), `Top`, or `Hidden`. The Plugin Market (`dsh-market`) and host footer actions such as DSH Mobile's **Mobile Access** always open from the footer More menu.
 - **Inbox behavior** *(shown in Inbox View)*:
   - **Working section**: Fold running/waiting threads into a collapsible **Working** shelf (returns to Active automatically when an unread completion arrives).
   - **Snooze shortcuts**: Add, edit, reorder, or reset up to 8 quick-snooze presets with live wake-time previews.
   - **Time format**: `System default`, `12-hour`, or `24-hour` for Snooze menu wake times.
 
-All preferences persist locally per profile across restarts.
+## Data and permissions
 
-## Compatibility & Known Limitations
+- The plugin reads session and subagent status, workspace folders and Git branch information. At cold start it reads local DSH session logs to reconstruct status and falls back to host APIs for unsupported formats. Message search uses DSH’s search service.
+- Inbox records and snooze presets live in DSH storage. UI preferences use browser local storage. Actions such as renaming, pinning, archiving, creating or editing projects and removing workspaces change real DSH data through host APIs.
+- When a Soma or legacy Superagent panel is available, the sidebar can poll its same-origin workbench endpoint for a badge. No third-party account is needed. The plugin does not send sessions to an external analytics service.
 
-- **Host requirement**: `dsh >= 0.2.2-rc.1` (verified on DeepSeek Harness `0.2.2-rc.5` and configured for `0.2.x` prerelease ranges).
-- **Sidebar shell CSS coupling**: Seamless wide-mode shell styling targets the current `@deepseek-ai/dsh-client-ui-sidebar` layout classes (`kB3qhq_*`). Major upstream host sidebar redesigns may require plugin updates; switching to **Workspaces View** always restores the unmodified native UI.
-- **Scope notes**:
-  - `capabilities.awaitedWork` is `false`; live running status uses native Host runtime/queue signals.
-  - Large-scale `1000`-root / `200`-member projections are verified via synthetic benchmarks rather than production telemetry.
+## Development and verification
 
-## Development & Architecture
+Node.js 24 is recommended. The test suite does not need a personal DSH profile or a separate upstream checkout.
 
 ```sh
-git clone https://github.com/tungloong/dsh-t3-inbox.git
+git clone https://github.com/Mengzeovo/dsh-t3-inbox.git
 cd dsh-t3-inbox
-npm install --ignore-scripts
-npm test
+npm ci --ignore-scripts
 npm run check
-npm audit --omit=dev
+npm test
+npm pack --ignore-scripts
 ```
 
-### Architecture & Reliability
+`index.js` manages the host service and session projections. `client.js` implements the sidebar, search, settings and project dialogs. `typert.js` defines the remote contract. `lib/` holds the state model, cold-log reader, Git helpers and snooze logic. `test/` covers the protocol, UI, workspaces, persistence and concurrency.
 
-Built for responsiveness and state safety under concurrent sessions: **O(1) incremental Host refreshes**, **optimistic Client updates with automatic failure rollback**, **HMAC-signed `writeContext` tokens**, **revision CAS + idempotent operation IDs**, and **order-preserving batch mutations**.
+## Credits and license
 
-- `index.js`: Host service (`T3InboxService`), progress projection, bounded child-tree aggregation (`concurrency = 2`), persistent attention domain, HMAC-signed `writeContext`, CAS actions, and conditional Undo.
-- `lib/model.js`: Pure progress fold, attention state classification, return sorting, ranked search, drag projection, and candidate selection.
-- `lib/snooze-presets.js`: Strict preset validation, weekday/DST calculation, and custom duration/date resolution.
-- `lib/schemas.js`: Strict Zod persistence and Typert wire schemas.
-- `lib/git-branch.js`: Repository branch and Git worktree detection.
-- `typert.js`: Strict Typert Host contribution (`unary` + `stream`).
-- `client.js`: Browser Remote mount, stream lifecycle, sidebar React UI, native context menus, keyboard shortcuts, tooltips, and Settings integration.
-- `locale/*.json`: Localized manifest metadata across 8 languages.
-- `test/`: Unit, protocol, DOM/React (`jsdom`, strict `512MB` heap cap), and concurrency tests (`160` tests total).
+Thanks to [tungloong](https://github.com/tungloong) for [T3 Inbox](https://github.com/tungloong/dsh-t3-inbox). This fork retains the original project history, copyright notice and [MIT license](LICENSE). The original implementation and example images come from upstream. [Mengzeovo](https://github.com/Mengzeovo/dsh-t3-inbox/releases) maintains and versions Plus separately; these are not upstream releases.
 
-## Related Projects
-
-- [T3 Code](https://github.com/pingdotgg/t3code) — inspiration for the sidebar visual design and attention-inbox workflow.
-- [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) — the host application and plugin ecosystem this plugin is built for.
-
-## License
-
-[MIT](LICENSE) © 2026 [tungloong](https://github.com/tungloong)
+The sidebar was inspired by [T3 Code](https://github.com/pingdotgg/t3code). This independent community plugin for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) is not affiliated with DeepSeek or Ping Labs.

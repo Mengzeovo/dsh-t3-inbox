@@ -3,53 +3,53 @@ import { createTypertRemoteInfo } from '@deepseek-ai/dsh-typert-protocol/remote-
 import { actionRequest, actionResult, emptyRequest, pinRequest, prepareRequest, prepareResult, snapshot, saveSnoozeSettingsRequest, saveSnoozeSettingsResult } from './lib/schemas.js';
 
 const codec = (name, schema) => ({
-  mode: 'strict', typeSymbol: `dsh-t3-inbox#${name}`, create: () => schema,
+  mode: 'strict', typeSymbol: `dsh-t3-inbox-plus#${name}`, create: () => schema,
 });
 const parameter = (name, schema) => ({
   name, wire: name, source: 'json', codec: codec(name, schema), strictCodec: codec(`${name}:strict`, schema),
 });
 
 const $remote = createTypertRemoteInfo({
-  package: 'dsh-t3-inbox',
+  package: 'dsh-t3-inbox-plus',
   methods: {
-    't3Inbox/snapshot': {
-      service: 't3Inbox', invocation: { kind: 'direct' },
+    't3InboxPlus/snapshot': {
+      service: 't3InboxPlus', invocation: { kind: 'direct' },
       parameters: [parameter('request', emptyRequest)],
       cancellation: { parameter: 'signal' }, result: codec('Snapshot', snapshot),
     },
-    't3Inbox/follow': {
-      service: 't3Inbox', invocation: { kind: 'direct' }, mode: 'stream',
+    't3InboxPlus/follow': {
+      service: 't3InboxPlus', invocation: { kind: 'direct' }, mode: 'stream',
       parameters: [parameter('request', emptyRequest)],
       cancellation: { parameter: 'signal' }, result: codec('SnapshotStream', snapshot),
     },
-    't3Inbox/act': {
-      service: 't3Inbox', invocation: { kind: 'direct' },
+    't3InboxPlus/act': {
+      service: 't3InboxPlus', invocation: { kind: 'direct' },
       parameters: [parameter('request', actionRequest)],
       cancellation: { parameter: 'signal' }, result: codec('ActionResult', actionResult),
     },
-    't3Inbox/pin': {
-      service: 't3Inbox', invocation: { kind: 'direct' },
+    't3InboxPlus/pin': {
+      service: 't3InboxPlus', invocation: { kind: 'direct' },
       parameters: [parameter('request', pinRequest)],
       cancellation: { parameter: 'signal' }, result: codec('PinResult', z.strictObject({ pinned: z.boolean() })),
     },
-    't3Inbox/prepare': {
-      service: 't3Inbox', invocation: { kind: 'direct' },
+    't3InboxPlus/prepare': {
+      service: 't3InboxPlus', invocation: { kind: 'direct' },
       parameters: [parameter('request', prepareRequest)],
       cancellation: { parameter: 'signal' }, result: codec('PrepareResult', prepareResult),
     },
-    't3Inbox/saveSnoozeSettings': {
-      service:'t3Inbox', invocation:{kind:'direct'}, parameters:[parameter('request',saveSnoozeSettingsRequest)],
+    't3InboxPlus/saveSnoozeSettings': {
+      service:'t3InboxPlus', invocation:{kind:'direct'}, parameters:[parameter('request',saveSnoozeSettingsRequest)],
       cancellation:{parameter:'signal'}, result:codec('SnoozeSettingsResult',saveSnoozeSettingsResult),
     },
   },
 }, z);
 
 export const TYPERT = {
-  package: 'dsh-t3-inbox', face: 'host', schemas: [],
+  package: 'dsh-t3-inbox-plus', face: 'host', schemas: [],
   get invocations() { return $remote.descriptors; },
   model: {
     services: [{
-      key: 't3Inbox', exportName: 'default', tags: [],
+      key: 't3InboxPlus', exportName: 'default', tags: [],
       description: 'Owner-only T3 attention snapshots and durable Inbox mutations.',
       members: [
         { kind: 'method', name: 'snapshot', signature: 'snapshot(request, signal): Promise<InboxSnapshot>' },

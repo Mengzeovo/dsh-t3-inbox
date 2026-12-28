@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { Service } from '@deepseek-ai/cordis';
+import { Context, Service, getTraceable, symbols } from '@deepseek-ai/cordis';
 import T3InboxService from '../index.js';
 import { classifyCard, foldProgress, initialProgress } from '../lib/model.js';
 import { record as recordSchema } from '../lib/schemas.js';
@@ -81,6 +81,40 @@ test('Host refreshes the Inbox when a session selects a model', async () => {
   listeners.get('session/event')(session,event);
   assert.equal(refreshes,1);
   assert.deepEqual(service.memberCache.get(session.id)?.progress.route,{...event.data,seq:11,time:1100});
+});
+
+test('userQuestions.ask tracking is an effect: disposing the plugin restores the shared service method', async () => {
+  const { service } = harness();
+  let seen = null;
+  class FakeQuestions { async ask() { seen = [...service.pending.values()].map((row) => row.kind); return 'answered'; } }
+  const questions = new FakeQuestions();
+  const disposers = [];
+  service.memberCache = new Map();
+  service.pending = new Map();
+  service.ownerEpochs = new Map();
+  service.ensureSnoozeSettings = async () => {};
+  service.requestRefresh = () => {};
+  service.refresh = async () => {};
+  service.scheduleCardRefresh = () => {};
+  service.ctx = {
+    storageDomain:{open:async () => ({close() {}})},
+    effect:(fn) => { const dispose = fn(); if (typeof dispose === 'function') disposers.push(dispose); return dispose; },
+    sessionProjections:{register:async () => ({stateOf:() => progress('a')})},
+    typert:{register:() => () => {}},
+    cordisInspect:{register:() => () => {}},
+    typertGateway:{getPendingRemoteEvents:() => []},
+    sessions:{get:() => undefined},
+    get:(name) => (name === 'userQuestions' ? questions : undefined),
+    on:() => () => {},
+  };
+  await service[Service.init]();
+  assert.equal(Object.hasOwn(questions, 'ask'), true);
+  assert.equal(await questions.ask({ agent:{ id:'a' }, questions:[{ id:'q1', question:'?' }] }), 'answered');
+  assert.deepEqual(seen, ['question']);
+  assert.equal(service.pending.size, 0);
+  for (const dispose of disposers.reverse()) dispose();
+  assert.equal(Object.hasOwn(questions, 'ask'), false);
+  assert.equal(questions.ask, FakeQuestions.prototype.ask);
 });
 
 test('loading a cold session refreshes its baseline without mutating attention metadata', async () => {
@@ -595,15 +629,15 @@ function createIncrementalServiceHarness(ids, { stateById = {}, readMemberHook =
       return writes;
     },
   });
-  const recordsTable = makeTable('dsh_t3_inbox', records);
-  const settingsTable = makeTable('dsh_t3_inbox_settings', settings);
+  const recordsTable = makeTable('dsh_t3_inbox_plus', records);
+  const settingsTable = makeTable('dsh_t3_inbox_plus_settings', settings);
   const counts = { list: 0, tree: 0, member: 0, resolveAgent: 0 };
   let pinnedIds = [];
   const ctx = {
     invocation: { peer: { principal: { kind: 'owner' } } },
     storageDomain: {
       open: async ({ name }) => ({
-        table: () => (name === 'dsh_t3_inbox' ? recordsTable : settingsTable),
+        table: () => (name === 'dsh_t3_inbox_plus' ? recordsTable : settingsTable),
         close: async () => {},
       }),
     },
@@ -685,6 +719,7 @@ test('inactive cold sessions get complete idle writeContext without resolveAgent
     },
   });
   await service[Service.init]();
+  await service.refreshing;
   const card = service.currentSnapshot.cards[0];
   assert.equal(card.cold, true);
   assert.equal(card.runtime.completeness, 'complete');
@@ -717,6 +752,7 @@ test('act, snapshot, pin, and saveSnoozeSettings refresh incrementally without f
   const ids = ['a', 'b', 'c', 'd', 'e'];
   const { service, counts, resetCounts } = createIncrementalServiceHarness(ids);
   await service[Service.init]();
+  await service.refreshing;
   const emitted = [];
   service.followers.add((snapshot) => emitted.push(snapshot));
   resetCounts();
@@ -759,6 +795,46 @@ test('act, snapshot, pin, and saveSnoozeSettings refresh incrementally without f
   assert.equal(emitted.length, 3);
 });
 
+test('calls made the way the Host makes them (through the cordis traceable Proxy) stay incremental', async () => {
+  // The Host reaches the service through cordis' traceable Proxy, whose every method read returns a fresh wrapper.
+  // A wrapper is not a test override of refresh(): snapshot(), follow(), a card event and act() must not fall back to a
+  // full rebuild (one sessionController.list() plus every root re-read). The tracker property is renamed so the
+  // harness ctx stays reachable; the method wrapping under test is cordis' own.
+  const ids = ['a', 'b', 'c'];
+  const { service, counts, resetCounts } = createIncrementalServiceHarness(ids);
+  await service[Service.init]();
+  await service.refreshing;
+  service[symbols.tracker] = { property: 't3InboxTestCaller' };
+  const hosted = getTraceable(new Context(), service);
+  assert.notEqual(hosted.refresh, T3InboxService.prototype.refresh, 'precondition: cordis hands callers wrapper functions');
+  resetCounts();
+
+  const snap = await hosted.snapshot({});
+  assert.equal(counts.list, 0, 'snapshot() serves the ready snapshot without a full rebuild');
+  assert.equal(snap.cards.length, ids.length);
+
+  const controller = new AbortController();
+  const stream = hosted.follow({}, controller.signal);
+  const first = await stream.next();
+  assert.equal(first.value.revision, service.currentSnapshot.revision);
+  assert.equal(counts.list, 0, 'follow() yields the ready snapshot without a full rebuild');
+  controller.abort();
+  await stream.return();
+
+  hosted.scheduleCardRefresh('b');
+  await service.cardRefreshFlush;
+  assert.equal(counts.list, 0, 'a session event refreshes its own card, not the whole list');
+  assert.equal(counts.tree, 1, 'only the touched root re-reads its subagent tree');
+
+  resetCounts();
+  const cardA = service.currentSnapshot.cards.find((item) => item.sessionId === 'a');
+  const settled = await hosted.act({ sessionId: 'a', operationId: crypto.randomUUID(), revision: cardA.revision, context: cardA.context, kind: 'settle' });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(settled.status, 'committed');
+  assert.equal(counts.list, 0, 'act() reclassifies the card without a full rebuild');
+  assert.equal(service.currentSnapshot.cards.find((item) => item.sessionId === 'a').section, 'settled');
+});
+
 test('slow background buildSnapshot does not clobber a newer act mutation', async () => {
   let holdSecondMember = false;
   let enteredSecondMember;
@@ -774,6 +850,7 @@ test('slow background buildSnapshot does not clobber a newer act mutation', asyn
     },
   });
   await service[Service.init]();
+  await service.refreshing;
 
   holdSecondMember = true;
   const bgRefresh = service.requestRefresh();
@@ -818,4 +895,217 @@ test('act honors optional request.at for batch settle/restore ordering while kee
   assert.equal(read().unsettledAt, explicitRestoreAt);
   assert.equal(restored.receipt.before.settledAt, explicitSettleAt);
   assert.equal(recordSchema.safeParse(read()).success, true);
+});
+
+test('Service.init builds cold baseline non-blockingly, follow() transitions building->ready, and dispose ends follow() cleanly', async () => {
+  let releaseList;
+  const listGate = new Promise((resolve) => { releaseList = resolve; });
+  const disposers = [];
+  const { service } = createIncrementalServiceHarness(['boot-1']);
+  service.ctx.effect = (fn) => {
+    const dispose = fn();
+    if (typeof dispose === 'function') disposers.push(dispose);
+    return dispose;
+  };
+  const origList = service.ctx.sessionController.list;
+  let firstCall = true;
+  service.ctx.sessionController.list = async () => {
+    if (firstCall) { firstCall = false; await listGate; }
+    return origList();
+  };
+
+  await Promise.race([
+    service[Service.init](),
+    new Promise((_, rej) => setTimeout(() => rej(new Error('Service.init blocked on cold scan')), 300)),
+  ]);
+  assert.equal(service.currentSnapshot.phase, 'building');
+
+  const buildingSnap = await Promise.race([
+    service.snapshot({}),
+    new Promise((_, rej) => setTimeout(() => rej(new Error('snapshot() blocked during cold scan')), 300)),
+  ]);
+  assert.equal(buildingSnap.phase, 'building');
+  assert.deepEqual(buildingSnap.cards, []);
+
+  const ac = new AbortController();
+  const stream = service.follow({}, ac.signal);
+  const firstFrame = await stream.next();
+  assert.equal(firstFrame.done, false);
+  assert.equal(firstFrame.value.phase, 'building');
+
+  const readyPromise = stream.next();
+  releaseList();
+  const secondFrame = await readyPromise;
+  assert.equal(secondFrame.done, false);
+  assert.equal(secondFrame.value.phase, 'ready');
+  assert.equal(secondFrame.value.cards.length, 1);
+
+  // Disposing the service ends parked follow() cleanly so hot-reloaded clients reconnect immediately.
+  const parked = stream.next();
+  for (const dispose of disposers.reverse()) dispose();
+  const ended = await Promise.race([
+    parked,
+    new Promise((_, rej) => setTimeout(() => rej(new Error('follow() hung after dispose')), 500)),
+  ]);
+  assert.equal(ended.done, true);
+  assert.equal(service.disposed, true);
+});
+
+test('cold tree/state caches avoid redundant reads and initialEnrolledAt keeps fast new completions unread', async () => {
+  const { service, counts, records, resetCounts } = createIncrementalServiceHarness(['old-1'], {
+    stateById: {
+      'old-1': { active: false, running: false, queue: null, pendingInput: [] },
+    },
+  });
+  records.clear();
+  await service[Service.init]();
+  await service.refreshing;
+  assert.equal(service.currentSnapshot.cards[0].section, 'settled');
+
+  // Unchanged cold session hits treeCache and coldStateCache on full rebuild.
+  resetCounts();
+  await service.refresh();
+  assert.equal(counts.tree, 0, 'cold treeCache skips redundant listDescendants');
+  assert.equal(counts.member, 0, 'coldStateCache skips redundant state read');
+
+  // Brand-new session completing after initialEnrolledAt stays Active + unread instead of being swallowed into settled.
+  const newerAt = service.initialEnrolledAt + 5000;
+  const origList = service.ctx.sessionController.list;
+  const origObserve = service.ctx.sessionQuery.observeSession;
+  service.ctx.sessionController.list = async () => {
+    const base = await origList();
+    return {
+      items: [
+        ...base.items,
+        { sessionId: 'fast-new', blank: false, updatedAt: newerAt, cwd: '/fast-new', projections: { values: { title: { title: 'fast-new' } } } },
+      ],
+    };
+  };
+  service.ctx.sessionQuery.observeSession = async (id) => {
+    if (id !== 'fast-new') return origObserve(id);
+    let state = initialProgress(0, 'fast-new');
+    state = foldProgress(state, { type: 'turn/start', seq: 1, time: newerAt - 100, data: { turn: 1 } });
+    state = foldProgress(state, { type: 'turn/end', seq: 2, time: newerAt, data: { turn: 1, reason: { kind: 'completed' } } });
+    return {
+      header: { id: 'fast-new', createdAt: newerAt - 100 },
+      projections: { values: { title: { title: 'fast-new' }, t3InboxProgress: state } },
+      [Symbol.dispose]() {},
+    };
+  };
+  await service.refresh();
+  const fastCard = service.currentSnapshot.cards.find((card) => card.sessionId === 'fast-new');
+  assert.equal(fastCard.section, 'active');
+  assert.equal(fastCard.newResult, true);
+});
+
+test('agent/status and api-session/status coalesce with session/event into O(1) single-card refresh, and cold caches invalidate null updatedAt and descendants', async () => {
+  const listeners = new Map();
+  let childRunning = false;
+  let observeChildCount = 0;
+  let observeRootCount = 0;
+  const { service, counts, resetCounts } = createIncrementalServiceHarness(['root-1', 'root-2'], {
+    stateById: {
+      'root-1': { active: true, running: false, queue: [], pendingInput: [] },
+      'root-2': { active: false, running: false, queue: null, pendingInput: [] },
+    },
+  });
+  const origOn = service.ctx.on;
+  service.ctx.on = (name, fn, opts) => {
+    listeners.set(name, fn);
+    return origOn(name, fn, opts);
+  };
+  service.ctx.subagents.listDescendants = async (id) => {
+    counts.tree += 1;
+    return id === 'root-1' ? [{ kind: 'child', id: 'child-1', label: 'worker' }] : [];
+  };
+  const origState = service.ctx.sessionController.state;
+  service.ctx.sessionController.state = async ({ sessionId }) => {
+    if (sessionId === 'child-1') {
+      counts.member += 1;
+      return childRunning
+        ? { active: true, running: true, queue: [], pendingInput: [] }
+        : { active: false, running: false, queue: null, pendingInput: [] };
+    }
+    return origState({ sessionId });
+  };
+  const origObserve = service.ctx.sessionQuery.observeSession;
+  service.ctx.sessionQuery.observeSession = async (id) => {
+    if (id === 'root-2') observeRootCount += 1;
+    if (id === 'child-1') observeChildCount += 1;
+    return origObserve(id);
+  };
+  const origList = service.ctx.sessionController.list;
+  service.ctx.sessionController.list = async () => {
+    const base = await origList();
+    return {
+      items: [
+        ...base.items,
+        { sessionId: 'child-1', origin: 'subagent', blank: false, updatedAt: 1000, cwd: '/child-1', projections: { values: { title: { title: 'child-1' } } } },
+      ],
+    };
+  };
+
+  await service[Service.init]();
+  await service.refreshing;
+
+  // 1. session/event + agent/status + api-session/status for a known root coalesce into one O(1) card refresh (0 full list scans).
+  resetCounts();
+  listeners.get('session/event')({ id: 'root-1', header: { id: 'root-1' } }, { type: 'turn/end', seq: 20, time: 2000 });
+  listeners.get('agent/status')({ agent: { id: 'root-1' }, status: 'idle' });
+  listeners.get('api-session/status')('root-1', false);
+  await service.cardRefreshFlush;
+  assert.equal(counts.list, 0, 'turn/end + agent/status + api-session/status must not trigger full list scan');
+  assert.equal(counts.tree, 1, 'coalesces into a single root-1 tree refresh');
+
+  // 2. refreshSessionCard invalidates descendant coldStateCache and memberCache even when sessionUpdatedAt has not advanced.
+  childRunning = true;
+  const beforeChildObserve = observeChildCount;
+  await service.refreshSessionCard('root-1');
+  assert.ok(observeChildCount > beforeChildObserve, 'descendant memberCache is cleared on refreshSessionCard');
+  assert.equal(service.currentSnapshot.cards.find((c) => c.sessionId === 'root-1').running, true);
+
+  // 3. memberCache entries written with updatedAt:null invalidate once a non-null updatedAt is known.
+  service.memberCache.set('root-2', { progress: progress('root-2'), header: { id: 'root-2' }, updatedAt: null });
+  const beforeRootObserve = observeRootCount;
+  await service.readMember('root-2', 'root-2', new AbortController().signal);
+  assert.ok(observeRootCount > beforeRootObserve, 'null updatedAt memberCache entry refreshes when listing updatedAt is non-null');
+});
+
+
+test('settle accepts an authentic context that outlived CONTEXT_TTL on an idle card but still rejects forged, foreign-generation, wrong-revision and unseen-result contexts', async (t) => {
+  // Regression: a card that got no refresh for 10+ minutes kept its old signed context, so 收尾 returned 'stale'
+  // and the GUI showed 收尾会话失败 / 会话状态已更新，请重试。 until a retry picked up the context pushed by the failed act.
+  const contextTtlMs = 10 * 60 * 1000;
+  const { service } = createIncrementalServiceHarness(['idle', 'forged', 'foreign', 'revision', 'unseen']);
+  await service[Service.init]();
+  await service.refreshing;
+  // The GUI keeps the cards from the last pushed snapshot; an idle card receives no further pushes.
+  const held = Object.fromEntries(service.currentSnapshot.cards.map((card) => [card.sessionId, structuredClone(card)]));
+  const decode = (token) => JSON.parse(Buffer.from(token.split('.')[0], 'base64url').toString('utf8'));
+  const realNow = Date.now;
+  t.mock.method(Date, 'now', () => realNow() + contextTtlMs + 60_000);
+  assert.ok(decode(held.idle.context).expiresAt < Date.now(), 'the held context has expired');
+  const settle = (sessionId, context = held[sessionId].context) => service.act({
+    sessionId, operationId: crypto.randomUUID(), revision: held[sessionId].revision, context, kind: 'settle',
+  });
+
+  const idle = await settle('idle');
+  assert.equal(idle.status, 'committed', idle.message);
+  assert.equal(service.currentSnapshot.cards.find((card) => card.sessionId === 'idle').section, 'settled');
+
+  const signature = held.forged.context.split('.')[1];
+  const tampered = Buffer.from(JSON.stringify({ ...decode(held.forged.context), expiresAt: Date.now() + contextTtlMs })).toString('base64url');
+  assert.equal((await settle('forged', `${tampered}.${signature}`)).status, 'stale', 'a tampered payload is rejected');
+  assert.equal((await settle('foreign', service.sign({ ...decode(held.foreign.context), generation: 'previous-host-generation' }))).status, 'stale', 'a context from another Host generation is rejected');
+  assert.equal((await settle('revision', service.sign({ ...decode(held.revision.context), revision: held.revision.revision + 1 }))).status, 'stale', 'a context bound to another record revision is rejected');
+
+  // A turn that completed after the held context was signed still blocks 收尾 of results the user has not seen.
+  const observe = service.ctx.sessionQuery.observeSession;
+  service.ctx.sessionQuery.observeSession = async (id, options) => {
+    const view = await observe(id, options);
+    if (id !== 'unseen') return view;
+    return { ...view, projections: { values: { ...view.projections.values, t3InboxProgress: progress('unseen', 20) } } };
+  };
+  service.sessionUpdatedAt.set('unseen', 2000);
+  assert.equal((await settle('unseen')).status, 'not-eligible', 'a result newer than the context is not settled');
 });

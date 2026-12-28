@@ -47,7 +47,7 @@ test('synthetic 1000-root projection retains bounded member concurrency', async 
   assert.equal(host.stats.lastTreeCalls, 1000);
   assert.equal(host.stats.lastMemberCalls, 1000);
   assert.equal(host.stats.lastMemberErrors, 0);
-  assert.equal(state.maxActive, 2);
+  assert.equal(state.maxActive, 8);
 });
 
 test('synthetic 200-member tree preserves every member and the concurrency limit', async () => {
@@ -60,14 +60,14 @@ test('synthetic 200-member tree preserves every member and the concurrency limit
   assert.equal(host.stats.lastTreeCalls, 1);
   assert.equal(host.stats.lastMemberCalls, 200);
   assert.equal(host.stats.lastMemberErrors, 0);
-  assert.equal(state.maxActive, 2);
+  assert.equal(state.maxActive, 8);
   const card = host.currentSnapshot.cards[0];
   assert.equal(card.members.length, 200);
   assert.equal(card.members[0].sessionId, 'root');
   assert.equal(card.members[199].sessionId, 'child-198');
 });
 
-test('multi-root multi-member projection shares the global member concurrency limit of 2', async () => {
+test('a small projection reads all four available members in parallel', async () => {
   const { host, state } = hostHarness(['root-a', 'root-b'], {
     'root-a': [{ kind: 'child', id: 'child-a' }],
     'root-b': [{ kind: 'child', id: 'child-b' }],
@@ -76,7 +76,21 @@ test('multi-root multi-member projection shares the global member concurrency li
   assert.equal(host.stats.lastRoots, 2);
   assert.equal(host.stats.lastMembers, 4);
   assert.equal(host.stats.lastMemberErrors, 0);
-  assert.equal(state.maxActive, 2);
+  assert.equal(state.maxActive, 4);
+});
+
+test('multi-root projection shares an eight-reader limit across all trees', async () => {
+  const ids = Array.from({ length: 8 }, (_, i) => `root-${i}`);
+  const children = Object.fromEntries(ids.map((id) => [id,
+    Array.from({ length: 5 }, (_, i) => ({ kind: 'child', id: `${id}-child-${i}` })),
+  ]));
+  const { host, state } = hostHarness(ids, children);
+  await host.refresh();
+  assert.equal(host.stats.lastRoots, 8);
+  assert.equal(host.stats.lastMembers, 48);
+  assert.equal(host.stats.lastMemberCalls, 48);
+  assert.equal(host.stats.lastMemberErrors, 0);
+  assert.equal(state.maxActive, 8);
 });
 
 test('oversized writeContext over the 100k wire limit disables settle and snooze', async () => {

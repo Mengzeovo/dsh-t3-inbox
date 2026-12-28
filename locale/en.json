@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Inbox",
-    "description": "An attention-first T3-style inbox for Harness sessions."
+    "title": "T3 Inbox Plus",
+    "description": "Fork of T3 Inbox with named multi-folder projects, folder search and native project editing."
   }
 }

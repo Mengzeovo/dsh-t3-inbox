@@ -1,18 +1,43 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { readGitBranch, readGitInfo } from '../lib/git-branch.js';
 
 const pluginRoot = fileURLToPath(new URL('..', import.meta.url));
 
+function hasGitAncestor(startDir) {
+  let dir = resolve(startDir);
+  for (let depth = 0; depth < 12; depth += 1) {
+    if (existsSync(join(dir, '.git'))) return true;
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return false;
+}
+
 describe('readGitBranch', () => {
-  it('reads the live plugin repo branch', () => {
-    const branch = readGitBranch(pluginRoot);
-    assert.equal(typeof branch, 'string');
-    assert.ok(branch.length > 0);
+  it('reads the live plugin repo branch (or a temp git fixture outside a git checkout)', () => {
+    if (hasGitAncestor(pluginRoot)) {
+      const branch = readGitBranch(pluginRoot);
+      assert.equal(typeof branch, 'string');
+      assert.ok(branch.length > 0);
+      return;
+    }
+    const dir = mkdtempSync(join(tmpdir(), 't3i-branch-'));
+    try {
+      mkdirSync(join(dir, '.git'));
+      writeFileSync(join(dir, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+      const nested = join(dir, 'plugins', 'dsh-t3-inbox-plus');
+      mkdirSync(nested, { recursive: true });
+      assert.equal(readGitBranch(nested), 'main');
+      assert.deepEqual(readGitInfo(nested), { branch: 'main', isWorktree: false });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('returns null outside a git tree', () => {
