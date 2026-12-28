@@ -2,7 +2,7 @@
 
 [English](README.md) · **简体中文** · [下载 v0.3.0](https://github.com/Mengzeovo/dsh-t3-inbox/releases/download/v0.3.0/dsh-t3-inbox-plus-0.3.0.tgz) · [MIT](LICENSE)
 
-**这是 [Mengzeovo](https://github.com/Mengzeovo) 独立维护的二次开发版**，原作为 [tungloong/dsh-t3-inbox](https://github.com/tungloong/dsh-t3-inbox)。保留原版 T3 风格的会话收件箱，在侧栏里增加多文件夹项目的创建、命名、搜索和编辑。
+**这是 [Mengzeovo](https://github.com/Mengzeovo) 独立维护的二次开发版**，原作为 [tungloong/dsh-t3-inbox](https://github.com/tungloong/dsh-t3-inbox)。Plus 保留原版 T3 风格的会话收件箱，支持直接在侧栏创建、命名、搜索和编辑多文件夹项目，也[减少了启动和刷新时的重复读写](#性能优化)。
 
 ## 把多个文件夹放进同一个项目
 
@@ -16,6 +16,15 @@
 **编辑已有项目：** 点 **添加项目 → 已有项目**，或在项目筛选器、收件箱设置里点 **编辑项目**，通过 DSH 原生窗口调整目录。若新建时主目录已被占用，Plus 不会用新草稿覆盖已有项目的名称或目录。
 
 名称和目录由 DSH 分步保存。若提示「项目已创建」但某一步未保存，请编辑该项目核对，不要重复新建。可用操作取决于当前连接的创建、改名及目录编辑权限。
+
+## 性能优化
+
+- **冷启动只读一遍日志。** Plus 在后台加载收件箱。对于尚未加载的会话，每次构建列表只需读一遍受支持的本地日志，就能提取标题、进度和子任务关系。日志格式不兼容时，Plus 改用 DSH 接口。
+- **减少重复读写。** 刷新列表时，Plus 会复用未变化的空闲会话状态和子任务列表。重启 DSH 后，如果会话成员的状态没变，Plus 就不必重新写入对应的收件箱记录。
+- **只刷新受影响的卡片。** 列表就绪后，Plus 会合并已知会话连续发来的状态通知，多个会话同时变化时批量更新。在[回归测试](https://github.com/Mengzeovo/dsh-t3-inbox/blob/v0.3.0/test/service.test.js#L1050-L1064)中，一轮结束时的三条通知只触发一次卡片刷新，没有重新扫描会话列表。
+- **多会话并行读取。** 构建完整列表时，主会话和子会话合计最多同时读取 8 个，原版 v0.2.7 的上限为 2。
+
+[规模测试](https://github.com/Mengzeovo/dsh-t3-inbox/blob/v0.3.0/test/scale.test.js#L40-L94)分别覆盖 1,000 个主会话、包含 200 个成员的单棵会话树，以及 8 个主会话共 48 个成员。测试验证成员完整性和并发上限，不衡量加载速度。
 
 ## 安装与切换
 

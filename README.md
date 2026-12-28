@@ -2,7 +2,7 @@
 
 **English** · [简体中文](README.zh.md) · [Download v0.3.0](https://github.com/Mengzeovo/dsh-t3-inbox/releases/download/v0.3.0/dsh-t3-inbox-plus-0.3.0.tgz) · [MIT](LICENSE)
 
-**An independent fork of [tungloong/dsh-t3-inbox](https://github.com/tungloong/dsh-t3-inbox), maintained by [Mengzeovo](https://github.com/Mengzeovo).** Plus adds named multi-folder projects, folder search and native project editing to the original T3-style inbox for DeepSeek Harness.
+**An independent fork of [tungloong/dsh-t3-inbox](https://github.com/tungloong/dsh-t3-inbox), maintained by [Mengzeovo](https://github.com/Mengzeovo).** Plus adds named multi-folder projects, folder search and native project editing to the original T3-style inbox for DeepSeek Harness. It also [reduces repeated reads and writes at startup and during updates](#performance).
 
 ## Keep related folders in one project
 
@@ -16,6 +16,15 @@ Suppose the storefront lives in `web`, the backend in `api` and the guides in `d
 **Already have a project?** Use **Add project → Existing project** or **Edit project** in the filter or inbox settings to open the native DSH editor. If a new draft points to an existing main folder, Plus leaves the saved name and folders alone.
 
 DSH saves the project, title and additional folders in separate steps. If the project was created but a later step failed, open the editor to check it rather than creating it again. Available actions depend on the connection’s create, rename and folder-editing permissions.
+
+## Performance
+
+- **One pass per log at startup.** The inbox loads in the background. For each unloaded session with a supported log format, Plus reads the log once per build to extract the title, progress and subagent relationships. DSH handles unsupported logs.
+- **Fewer reads and writes.** When rebuilding the list, Plus reuses cached state and subagent lists for unchanged, idle sessions. After a DSH restart, Plus skips rewriting inbox records whose session data has not changed.
+- **Targeted card updates.** Once the list is ready, Plus combines bursts of status events for known sessions and updates affected cards in batches. In a [regression test](https://github.com/Mengzeovo/dsh-t3-inbox/blob/v0.3.0/test/service.test.js#L1050-L1064), three events at the end of a turn trigger one card refresh and no full session scan.
+- **Bounded parallel reads.** During a full rebuild, all root sessions and their children share a limit of 8 concurrent session reads, up from 2 in upstream v0.2.7.
+
+[Scale tests](https://github.com/Mengzeovo/dsh-t3-inbox/blob/v0.3.0/test/scale.test.js#L40-L94) cover 1,000 root sessions, a single tree with 200 members, and 48 members across 8 roots. They check that no members are lost and that reads stay within the concurrency limit. They do not measure load times.
 
 ## Installation and switching versions
 
